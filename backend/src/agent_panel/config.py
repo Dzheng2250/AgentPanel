@@ -1,0 +1,62 @@
+"""全局配置（pydantic-settings）。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """从环境变量 / .env 加载。"""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # 数据目录
+    agent_panel_data_dir: Path = Path("./data")
+
+    # 服务
+    host: str = "127.0.0.1"
+    port: int = 8000
+
+    # 日志
+    log_level: str = "INFO"
+    log_json: bool = False
+
+    # 默认协作配置
+    default_quorum: int = 2
+    default_reviewer_timeout_minutes: int = 30
+    default_auto_approve_on_timeout: bool = False
+    daily_cost_budget_usd: float = 5.0
+
+    # Writer Lock
+    lock_ttl_seconds: int = 300
+    heartbeat_interval_seconds: int = 30
+
+    # Watchdog
+    watchdog_interval_seconds: int = 60
+    claude_exe_warn_threshold: int = 4
+
+    # CORS
+    cors_origins: list[str] = ["http://localhost:5173"]
+
+    @property
+    def db_path(self) -> Path:
+        return self.agent_panel_data_dir / "panel.db"
+
+    @property
+    def log_dir(self) -> Path:
+        return self.agent_panel_data_dir / "logs"
+
+    def ensure_dirs(self) -> None:
+        self.agent_panel_data_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+
+settings = Settings()
+settings.ensure_dirs()
