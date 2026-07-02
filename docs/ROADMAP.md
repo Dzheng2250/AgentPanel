@@ -1,319 +1,422 @@
 # 路线图
 
-> 4 周 MVP + 后续
+> 目标：交付一个**端到端可用的本地产品**（含前端）
 >
-> 每周末有可演示的产物
+> 每个 milestone 都有用户视角验收 + git commit
 
 ---
 
 ## 总览
 
 ```
-W1 ──────────► W2 ──────────► W3 ──────────► W4 ──────────► W5+
-CLI 跑通       FastAPI 后端     React 前端     打磨+Tauri     多任务并行
-loop          + WebSocket      + 看板         监控+重放      agent 模板
+M1-M6   Docs aligned with PROMPT_FRAMEWORK            ✓ 完成
+M7-M17  Backend：DB + agents + FastAPI + WS           ← 进行中
+M18-M25 Frontend：React + Vite + 全流程页面
+M26     E2E 用户视角测试 + bug fix
+M27-M28 README + final commit + tag v0.1
 ```
-
-| 阶段 | 周期 | 目标 | 产物 |
-|---|---|---|---|
-| W0 | 0.5 天 | 项目脚手架 + uv/pnpm 初始化 | 可运行的目录结构 |
-| W1 | 4-5 天 | CLI 跑通完整 loop | 4 个 agent session + SQLite + writer lock + reviewer + commit/评审 |
-| W2 | 5 天 | FastAPI + WebSocket 后端 | REST API + 事件流 |
-| W3 | 5-7 天 | React 前端 | 任务看板 + agent 卡片 + 评论审批 |
-| W4 | 3-4 天 | 打磨 + Tauri 打包 | 错误恢复、监控、可重放、桌面安装包 |
-| 后续 | — | 多任务并行、agent 模板、cost 预算 | — |
 
 ---
 
-## W0 · 项目脚手架（半天）
+## Milestone 详细
 
-**目标**：建好仓库结构，跑通"hello world"。
+### ✅ M1 · git 初始化（5min）
 
+**目标**：干净仓库，token 不入库。
+
+- [x] git init
+- [x] .gitignore 写好（`.claude/` 在外，`data/*.db*` 在外）
+- [x] commit "W0: initial scaffold"
+
+**用户视角验收**：`git log` 看得到 commit，`cat .claude/settings.json` 不在 git 里。
+
+---
+
+### ✅ M2-M6 · 文档对齐 PROMPT_FRAMEWORK（已完成）
+
+**用户视角验收**：5 个核心文档互相引用一致，状态机、消息流、agent 三层、@mention 协议在所有文档里描述相同。
+
+---
+
+### 🔄 M7 · Backend 项目脚手架
+
+**目标**：`backend/` 目录可用 `uv sync` 一键装依赖。
+
+- [ ] `pyproject.toml`（uv 管理）
+- [ ] 依赖：fastapi / uvicorn / sqlalchemy[asyncio] / aiosqlite / pydantic-settings / claude-agent-sdk / structlog / aiofiles
+- [ ] 完整目录结构（按 ARCHITECTURE.md §10.1）
+- [ ] `.env.example`
+
+**用户视角验收**：
 ```bash
-mkdir agent-panel && cd agent-panel
-mkdir backend frontend docs data
-
-# 后端
 cd backend
-uv init
-uv add fastapi uvicorn[standard] sqlalchemy[asyncio] aiosqlite pydantic-settings
-uv add claude-agent-sdk structlog
-uv run python -c "from claude_agent_sdk import query; print('OK')"
-
-# 前端
-cd ../frontend
-pnpm create vite . --template react-ts
-pnpm add zustand
-pnpm add -D tailwindcss postcss autoprefixer
-pnpm dlx tailwindcss init -p
-pnpm add class-variance-authority clsx tailwind-merge
-pnpm dlx shadcn@latest init
-
-# Git
-cd ..
-git init
-echo ".venv/" > .gitignore
-echo "node_modules/" >> .gitignore
-echo "data/*.db*" >> .gitignore
-git add . && git commit -m "W0: scaffold"
+uv sync
+uv run python -c "from agent_panel.config import settings; print(settings.workspace_default)"
 ```
-
-**验收**：两个目录都跑通 `print("hello")`。
+打印成功，不报 ImportError。
 
 ---
 
-## W1 · CLI MVP（4-5 天）
+### M8 · DB 模型 + WAL session
 
-**目标**：纯命令行、不带 UI，跑通"创建任务 → Planner 拆解 → Writer 写 → Reviewer 评 → 推进"的完整 loop。
+**目标**：所有表可创建，可读写。
 
-### W1.1 数据层（Day 1）
+- [ ] `db/models.py`（完全照 DATA_MODEL.md §3）
+- [ ] `db/session.py`（WAL + busy_timeout）
+- [ ] `db/repo/*.py`（task / work_item / message / agent / group / event）
+- [ ] `init_db()` 启动建表
 
-- 建 SQLite 表（[DATA_MODEL.md](./DATA_MODEL.md)）
-- SQLAlchemy 2.x async session
-- `Base.metadata.create_all()`
-- 简单的 Repository：`TaskRepo.create`、`WorkItemRepo.claim`、`CommitRepo.add`
+**用户视角验收**：
+```bash
+uv run python -c "
+import asyncio
+from agent_panel.db import init_db, SessionLocal
+from agent_panel.db.repo.task_repo import TaskRepo
 
-**验收**：
+async def main():
+    await init_db()
+    async with SessionLocal() as s:
+        repo = TaskRepo(s)
+        t = await repo.create(title='test', description='', workspace='/tmp', group_id='x')
+        print(t.id)
+asyncio.run(main())
+"
+```
+应该打印出一个 UUID。
+
+---
+
+### M9 · Prompt 模板 loader + seed
+
+**目标**：12 个预定义角色的 system prompt 从 `templates/roles/*.md` 加载到 DB。
+
+- [ ] `prompts/loader.py`（PromptLoader 类）
+- [ ] `prompts/seed.py`（启动时 seed）
+- [ ] 12 个 `templates/roles/*.md` 占位文件（TODO 标记让用户填具体内容）
+
+**用户视角验收**：
+```bash
+uv run python -c "
+import asyncio
+from agent_panel.prompts.seed import seed_all
+from agent_panel.db import init_db
+
+async def main():
+    await init_db()
+    n = await seed_all()
+    print(f'Seeded {n} agents')
+asyncio.run(main())
+"
+```
+打印 12。
+
+---
+
+### M10 · AgentBackend 抽象 + ClaudeBackend
+
+**目标**：backend 可换，v1 只有 ClaudeBackend 可用。
+
+- [ ] `backends/base.py`（Protocol + dataclass）
+- [ ] `backends/claude_code.py`（包装 claude-agent-sdk）
+- [ ] `backends/codex.py`、`backends/opencode.py`（stub）
+
+**用户视角验收**：
 ```python
-async with SessionLocal() as s:
-    task = await task_repo.create(title="test", workspace="/tmp", description="...")
-    assert task.id is not None
-```
-
-### W1.2 Writer Lock + 4 个 Agent（Day 2-3）
-
-- `WriterLock`（asyncio.Lock + 心跳）
-- `WriterAgent.start()` 启 ClaudeSDKClient
-- `ReviewerAgent.review()` 用 `query()` + `resume=`
-- `PlannerAgent.plan()` 用 `query()` + `output_format={"type":"json_schema"}`
-- **测试场景**：手动跑一个 3-WI 任务，看 commit/评审/推进
-
-**验收**：
-```bash
-python scripts/run_mvp.py --task "实现 hello world"
-# 输出：
-#   Planner: 拆出 2 个 WI
-#   Writer → WI-1 → commit
-#   Reviewer A: approve
-#   Reviewer B: approve
-#   ✓ WI-1 done
-#   Writer → WI-2 → commit
-#   Reviewer A: request_changes (high)
-#   ✗ WI-2 回到 writing
-#   Writer 据此修改 → commit v2
-#   ✓ WI-2 done
-#   ✓ 任务 done
-```
-
-### W1.3 异常处理（Day 4）
-
-- Writer 进程崩溃检测（subprocess `poll()` + timeout）
-- Watchdog 每 60s 扫一次
-- 异常 Writer → lock 强制释放 + WI 标记 `aborted`
-
-**验收**：手动 kill `claude.exe`，30s 内 lock 被 watchdog 释放。
-
-### W1.4 命令行 demo（Day 5）
-
-```bash
-# scripts/run_mvp.py
-python scripts/run_mvp.py "在 D:\my-project 实现用户登录"
-
-# 实时输出：
-# [Planner] 拆解中...
-# [Planner] → 3 个 WI
-# 
-# [Writer] 抢锁 → WI-1 (DB 表)
-# [Writer] Reading schema... Creating migration...
-# [Writer] commit: "创建 users 表..."
-# [Lock] 释放
-# 
-# [Reviewer-security] 加载 writer session...
-# [Reviewer-security] approve
-# [Reviewer-tech] request_changes (high): "缺少 unique 约束"
-# 
-# [Writer] 抢锁 → WI-1 (再次)
-# [Writer] 修改 migration...
-# [Writer] commit v2
-# 
-# ... (继续)
+from agent_panel.backends import get_backend
+b = get_backend("claude-code")
+assert b.name == "claude-code"
 ```
 
 ---
 
-## W2 · FastAPI 后端（5 天）
+### M11 · WriterLock（心跳 + watchdog）
 
-**目标**：把 W1 的脚本包成 HTTP + WebSocket 服务。
+- [ ] `core/writer_lock.py`（asyncio.Lock + heartbeat + watchdog 后台任务）
 
-### W2.1 REST API 骨架（Day 1）
+**用户视角验收**：
+```python
+from agent_panel.core.writer_lock import WriterLock
+lock = WriterLock(repo)
+tok = await lock.acquire(session_id="x", work_item_id="y", agent_role="writer")
+await lock.heartbeat(tok)
+await lock.release(tok, reason="committed")
+```
 
-- FastAPI app + lifespan
-- `tasks.py` / `work_items.py` / `comments.py` / `agents.py` 路由
-- Pydantic models 校验
-- 错误处理中间件
+---
 
-**验收**：
+### M12 · Agent 类（coordinator / writer / reviewer / architect）
+
+- [ ] `agents/base.py`（Agent 基类 + lifecycle）
+- [ ] `agents/coordinator.py`
+- [ ] `agents/writer.py`
+- [ ] `agents/reviewer.py`
+- [ ] `agents/architect.py`
+- [ ] `agents/user_agent.py`（不走 LLM）
+
+**用户视角验收**：每个 agent 类有 `start / send / interrupt / shutdown` 方法，能 mock backend 跑。
+
+---
+
+### M13 · MessageRouter + TriggerEngine
+
+- [ ] `orchestration/router.py`（@mention 路由 + 唤醒）
+- [ ] `orchestration/triggers.py`（8 个 trigger）
+
+**用户视角验收**：发一条 @backend-impl 的消息，backend-impl agent 被注入新 prompt（mock 验证）。
+
+---
+
+### M14 · Orchestration loop（阶段流转 + quorum）
+
+- [ ] `orchestration/loop.py`（per-WI 状态机）
+- [ ] `orchestration/quorum.py`（投票汇总）
+- [ ] `orchestration/watchdog.py`（idle 检测）
+
+**用户视角验收**：mock 一个完整 WI（executing → commit → review → quorum → done），状态机正确推进。
+
+---
+
+### M15 · FastAPI REST 端点
+
+- [ ] `main.py`（FastAPI app + lifespan）
+- [ ] 所有 `api/*.py` 路由（按 API.md）
+
+**用户视角验收**：
 ```bash
+curl http://localhost:8000/api/health
+# {"status":"ok",...}
+
 curl -X POST http://localhost:8000/api/tasks \
   -H "Content-Type: application/json" \
-  -d '{"title":"...","description":"...","workspace_path":"..."}'
-# 201 + task id
-
-curl http://localhost:8000/api/tasks
-# 200 + tasks list
+  -d '{"title":"...","description":"...","workspace_path":"/tmp","group_id":"software-dev"}'
+# 201 + task object
 ```
 
-### W2.2 Agent Manager 改造（Day 2）
+---
 
-- 把 W1 的"全局单例 agent"改成"按 task 动态启停"
-- `AgentManager` 注册/注销 agent session
-- 暴露 `/api/agents` 查看状态
+### M16 · WebSocket hub
 
-### W2.3 WebSocket Hub（Day 3）
+- [ ] `core/ws_hub.py`（ConnectionManager）
+- [ ] `api/ws.py`（/ws 路由 + 消息分发）
 
-- `/ws` 端点 + ConnectionManager
-- 订阅 / 取消订阅
-- 转发所有 agent 事件
+**用户视角验收**：
+```bash
+# 终端 1：连接 WS
+websocat ws://localhost:8000/ws
 
-**验收**：浏览器连 `ws://localhost:8000/ws`，用 websocat 发 `{"type":"subscribe_all"}`，能看到所有 commit/评论事件。
+# 终端 2：触发事件
+curl -X POST http://localhost:8000/api/messages -d '{...}'
 
-### W2.4 Orchestration Loop（Day 4）
-
-- `orchestration/loop.py` 跑主循环
-- `quorum.py` 投票汇总策略
-- commit 完自动触发 reviewer
-- reviewer 投票达 quorum 自动推进
-
-### W2.5 集成测试（Day 5）
-
-- `pytest` 跑端到端：创建 task → 跑完 → 断言最终 status
+# 终端 1 应该实时收到 message_created 事件
+```
 
 ---
 
-## W3 · React 前端（5-7 天）
+### M17 · CLI smoke test + 用户视角验证 ⭐
 
-**目标**：一个可看的面板，跑完一个 task 后能回看完整历史。
+**目标**：从命令行跑通完整 loop。
 
-### W3.1 项目搭建（Day 1）
+- [ ] `scripts/run_mvp.py`（创建任务 → 等完成 → 打印总结）
+- [ ] `scripts/seed_demo_task.py`（塞示例任务）
+- [ ] `docs/USER_TEST_REPORTS/M17-cli-mvp.md`（验证报告）
 
-- Vite + React + TS + Tailwind + shadcn/ui
-- Vite 代理到 FastAPI
-- WebSocket 自动重连 hook
-- Zustand stores 雏形
+**用户视角验收**：实际跑一次：
+```bash
+uv run python -m agent_panel.scripts.run_mvp \
+  --workspace /tmp/test-workspace \
+  --task "在 /tmp/test-workspace 创建一个 hello.py 文件"
+```
+观察输出：coordinator 启动 aligning → architect 拆 WI → writer 写代码 → reviewer 评审 → done。
 
-### W3.2 任务看板（Day 2）
-
-- 主页：左侧任务列表 + 右侧任务详情
-- 创建任务表单
-- shadcn `Card` / `Button` / `Form`
-
-### W3.3 Agent 卡片（Day 3）
-
-- 4 张卡片：Planner / Writer / Reviewer A / Reviewer B
-- Writer 卡片有"🔒 writing"角标
-- 流式输出打字机效果
-- 文件 diff 折叠
-
-### W3.4 评论 / 审批（Day 4）
-
-- Comment 列表（按 verdict 颜色编码）
-- approve / request_changes 按钮（即使非 reviewer 也能发评论）
-- 实时投票统计
-
-### W3.5 WorkItem Kanban（Day 5）
-
-- 任务详情页：每个 WI 一张卡
-- 按 status 分列：pending / writing / review / done
-- 拖拽不实现（V1 太花时间）
-
-### W3.6 历史回看（Day 6）
-
-- 完成的任务可以展开看 timeline
-- commit → 评论 → 修改 → 再 commit 的完整对话
-
-### W3.7 联调 + 修 bug（Day 7）
-
-- 跑真实场景 5 次，找 bug
-- 流式输出兼容性（M3 不发 delta）
-- WebSocket 断线重连
-
-**验收**：录一个 3 分钟的 demo 视频，发给朋友看，朋友能看懂。
+记录实际耗时、token 消耗、出现的问题。
 
 ---
 
-## W4 · 打磨 + Tauri 打包（3-4 天）
+### M18 · Frontend 脚手架
 
-### W4.1 监控（Day 1）
+- [ ] `frontend/` Vite + React + TS + Tailwind + shadcn/ui
+- [ ] 路由骨架（Dashboard / TaskDetail / GroupManager / Settings）
+- [ ] Vite 代理到 FastAPI
 
-- `/api/health` 完整
-- structlog 日志写到 `~/.agent-panel/logs/`
-- 健康检查告警（cost 超阈值 / 子进程泄漏）
-
-### W4.2 可重放（Day 2）
-
-- 把 task 的所有 event dump 成 `.jsonl`
-- 加载 `.jsonl` 重放：UI 上重演整个流程
-
-### W4.3 Tauri 壳（Day 3）
-
-- `pnpm tauri init`
-- 配 `tauri.conf.json`
-- Rust 端启动 FastAPI 子进程
-
-### W4.4 打包 + 自测（Day 4）
-
-- `pnpm tauri build`
-- 生成 `.exe`（Windows）/ `.dmg`（macOS）
-- 装到干净机器跑通
+**用户视角验收**：
+```bash
+cd frontend
+pnpm install
+pnpm dev
+# 浏览器打开 http://localhost:5173
+# 看到 Dashboard 空状态
+```
 
 ---
 
-## 后续（W5+）
+### M19 · Frontend API + WS clients
 
-### 优先级 P0（你一定会要）
-- **多任务并行**：当前实现 1 个 task 串行；要做成 N 个 task 同时跑
-- **Agent 模板**：用户自定义角色 system prompt、tools、permission
-- **Cost 预算**：单 task / 单日上限，超了自动暂停
+- [ ] `lib/api.ts`（fetch wrapper + 类型）
+- [ ] `lib/ws.ts`（自动重连 WS client）
+- [ ] `hooks/useWebSocket.ts`
 
-### 优先级 P1
-- **语音输入**：对着麦克风说"开始 WI-2"，自动转文字 → 触发
-- **任务导入**：从 GitHub issue / Linear / Jira 拉任务
-- **导出报告**：完成的任务生成 Markdown 报告（commit 摘要 + diff 链接）
-- **重试策略**：reviewer 反复打回 3 次 → 自动升级为"人工决策"
-
-### 优先级 P2
-- **远程访问**：局域网内其他机器也能访问面板
-- **多用户**：加 auth + per-user workspace
-- **Agent 行为分析**：统计哪个 reviewer 最严格 / 哪个 writer 最高效
+**用户视角验收**：前端 dev tools 看到 WS 连接成功 + 心跳。
 
 ---
 
-## 不做（Anti-Roadmap）
+### M20 · Zustand stores
 
-明确**不**做的事，避免范围蔓延：
+- [ ] `stores/useTaskStore.ts`
+- [ ] `stores/useMessageStore.ts`
+- [ ] `stores/useAgentStore.ts`
+- [ ] `stores/useUiStore.ts`
 
-- ❌ 移动 App（Web 够用）
-- ❌ 多用户实时协作（单机单用户场景）
-- ❌ 自建 LLM（用现有的 Claude Code）
-- ❌ 把 agent 部署到云（本地优先）
-- ❌ 支持其它 LLM provider 切换（你的 MiniMax 已经配好）
-- ❌ 复杂的 RBAC 权限（一两个 reviewer 不需要）
+**用户视角验收**：刷新页面后状态恢复。
 
 ---
 
-## 验收 checklist（MVP 完成）
+### M21 · Dashboard 页面 ⭐ 用户视角
 
-W4 结束时应满足：
+- [ ] `pages/Dashboard.tsx`
+- [ ] 任务列表 + 状态筛选
+- [ ] 创建任务表单（标题 / 描述 / workspace / group）
 
-- [ ] 能创建任务，UI 上看到拆解后的 WI
-- [ ] Writer 自动抢锁，能写代码、生成 commit
-- [ ] Reviewer 自动被触发，给出评论
-- [ ] 多数同意后 WI 自动进入 done
-- [ ] 任一 reviewer 标 block → WI 强制回退
-- [ ] 流式输出可见（虽然 MiniMax 是非真流式）
-- [ ] WebSocket 断线后能重连
-- [ ] `/api/health` 显示一切正常
-- [ ] SQLite 文件 < 50 MB（跑完 1 个中等任务）
-- [ ] Tauri 打包后 `.exe` 能装到干净 Windows 跑
-- [ ] 关 Tauri 窗口，所有 CLI 子进程被清理
-- [ ] README 写清楚怎么从零启动
+**用户视角验收**：
+- 打开 http://localhost:5173
+- 看到空状态："还没有任务"
+- 点"+ 新建任务"，填表，提交
+- 回到 Dashboard 看到任务卡片
+- 点卡片进入 TaskDetail
+
+---
+
+### M22 · TaskDetail 页面 ⭐ 用户视角（核心）
+
+- [ ] `pages/TaskDetail.tsx`
+- [ ] 时间线（消息流）
+- [ ] MessageComposer（@mention 自动补全）
+- [ ] WorkItem Kanban 列
+
+**用户视角验收**：
+- 进入 task 详情页
+- 看到消息按时间排列（agent 输出是流式的）
+- 在消息框输入"@writer 你好"，自动补全弹出候选
+- 发送消息 → UI 立即显示 → writer agent 被唤醒开始响应
+
+---
+
+### M23 · AgentCard 流式输出 ⭐ 用户视角
+
+- [ ] `components/agent/AgentCard.tsx`
+- [ ] `components/agent/StreamingText.tsx`（批处理 setState）
+- [ ] Writer 卡片显示 🔒 锁标识
+- [ ] Reviewer 卡片显示正在评估
+
+**用户视角验收**：
+- 任务运行时，每个 agent 一张卡
+- Writer 卡片实时打字机效果
+- Reviewer 卡片显示"评审中..."
+- 阶段切换时卡片状态变色
+
+---
+
+### M24 · Group + Custom agent 管理 ⭐ 用户视角
+
+- [ ] `pages/GroupManager.tsx`
+- [ ] 组成员列表 + 添加 / 移除
+- [ ] "+ 创建 Custom Agent" 表单
+
+**用户视角验收**：
+- 进入 GroupManager
+- 看到 software-dev 组 + 10 个默认成员
+- 点"+ 添加 agent"，从 12 个预定义里选
+- 点"+ 创建自定义"，填表，提交 → 新 agent 出现在列表
+
+---
+
+### M25 · Health / status 侧边栏
+
+- [ ] `components/status/HealthBadge.tsx`
+- [ ] `components/status/ProcessMonitor.tsx`（显示 claude.exe 数量）
+- [ ] `components/status/CostDisplay.tsx`
+
+**用户视角验收**：侧边栏实时显示：
+- 后端健康状态（绿/红）
+- 当前 claude.exe 进程数
+- 累计 cost
+
+---
+
+### M26 · 完整 E2E 用户视角测试 ⭐⭐
+
+**这是最重要的 milestone**。模拟真实用户走通完整流程：
+
+1. 启动后端 + 前端
+2. 打开浏览器，进入 Dashboard
+3. 创建一个有意义的真实任务（不是 hello world）
+4. 走完 aligning（跟 coordinator 对话）
+5. 走完 planned（看 architect 拆解）
+6. 走完 executing（看 writer 写代码）
+7. 走完 reviewing（看 reviewer 评审，可能被打回）
+8. 走完 summarizing
+9. 中途插入用户消息（@某个 agent）
+10. 中途切换到 GroupManager，加一个 custom agent
+11. 检查 git log（应该是 agent 名字的 commit）
+12. 看总 cost
+
+**输出**：`docs/USER_TEST_REPORTS/M26-full-e2e.md`，含：
+- 完整测试步骤
+- 每步的截图或转录
+- 发现的 bug 列表
+- 修复记录
+
+---
+
+### M27 · README
+
+- [ ] 顶层 `README.md`：项目介绍 + 截图 + 一键启动
+- [ ] `backend/README.md`：依赖、env、启动
+- [ ] `frontend/README.md`：依赖、启动
+
+**用户视角验收**：新用户按 README 5 分钟内能跑起来。
+
+---
+
+### M28 · Final commit + tag v0.1
+
+- [ ] 清理临时文件
+- [ ] 全部 commit
+- [ ] git tag v0.1
+- [ ] 写 CHANGELOG.md
+
+---
+
+## Anti-Roadmap（明确不做）
+
+- ❌ 移动 App
+- ❌ 多用户实时协作
+- ❌ 自建 LLM
+- ❌ 部署到云
+- ❌ 切换其它 LLM provider（你的 MiniMax 已经配好）
+- ❌ 复杂 RBAC
+
+---
+
+## MVP 验收（M26 通过后）
+
+- [ ] 能创建真实任务，UI 看到拆解后的 WI
+- [ ] Writer 自动抢锁，写代码，commit（用 agent 名字作为 git author）
+- [ ] Reviewer 自动触发，给 verdict
+- [ ] 多数同意后自动推进
+- [ ] 流式输出可见
+- [ ] 用户消息能 @ 唤醒 agent
+- [ ] WS 断线能重连
+- [ ] 能创建 custom agent 并加入组
+- [ ] 健康检查显示正常
+- [ ] 关 Tauri 窗口，所有 CLI 子进程被清理（v1 用 web，关浏览器后通过 lifespan 清理）
+
+---
+
+## v0.2 之后（不做也行）
+
+- Tauri 桌面打包
+- 多任务并行
+- Agent 行为分析
+- 远程访问
+- 多用户
+- 任务导入（GitHub / Linear）
