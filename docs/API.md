@@ -1,559 +1,459 @@
 # API 设计
 
-> FastAPI 后端对外暴露两类接口
+> FastAPI 后端 + WebSocket
 >
-> - REST：CRUD 操作
-> - WebSocket：实时事件流 + 控制指令
+> REST CRUD + WebSocket 事件流 + 控制指令
+>
+> **本文档已对齐 [`PROMPT_FRAMEWORK.md`](./PROMPT_FRAMEWORK.md) 和 [`DATA_MODEL.md`](./DATA_MODEL.md)**
 
 ---
 
-## 1. REST API
+## 1. 总览
 
-所有路径前缀 `/api`。请求 / 响应统一 JSON。
-错误响应格式：
-```json
-{ "error": { "code": "WRITER_LOCK_HELD", "message": "...", "detail": {} } }
-```
+所有 REST 路径前缀 `/api`。请求 / 响应统一 JSON。
 
-### 1.1 任务
-
-#### `POST /api/tasks` 创建任务
-
-```http
-POST /api/tasks
-Content-Type: application/json
-
-{
-  "title": "实现用户登录模块",
-  "description": "支持邮箱+密码登录、JWT 签发、刷新 token",
-  "workspace_path": "D:\\my-project",
-  "config": {
-    "quorum": 2,
-    "reviewer_count": 3,
-    "veto_roles": ["reviewer-security"]
-  }
-}
-```
-
-→ `201 Created`
-```json
-{
-  "id": "uuid-...",
-  "status": "pending",
-  "created_at": "2026-07-03T..."
-}
-```
-
-#### `GET /api/tasks` 列表
-
-```http
-GET /api/tasks?status=in_progress&limit=20
-```
-
-→ `200 OK`
-```json
-{
-  "tasks": [
-    { "id": "...", "title": "...", "status": "in_progress",
-      "total_cost_usd": 1.23, "work_item_count": 5,
-      "created_at": "...", "updated_at": "..." }
-  ],
-  "total": 12
-}
-```
-
-#### `GET /api/tasks/{id}` 详情
-
-→ `200 OK`
-```json
-{
-  "id": "...",
-  "title": "...",
-  "description": "...",
-  "workspace_path": "...",
-  "status": "in_progress",
-  "config": { "quorum": 2, ... },
-  "total_cost_usd": 1.23,
-  "work_items": [
-    {
-      "id": "wi-1", "sequence": 1, "title": "数据库表",
-      "status": "done", "commits": [...], "comments": [...],
-      "vote_tally": { "approve_count": 2, "reject_count": 0, ... }
-    },
-    { "id": "wi-2", "sequence": 2, "status": "writing", ... },
-    { "id": "wi-3", "sequence": 3, "status": "pending", ... }
-  ]
-}
-```
-
-#### `POST /api/tasks/{id}/abort` 终止任务
-
-→ `200 OK`
-
-#### `DELETE /api/tasks/{id}` 删除（级联 work_items）
-
-→ `204 No Content`
-
----
-
-### 1.2 Work Item
-
-#### `POST /api/tasks/{task_id}/work_items` Planner 批量拆解
-
-```http
-POST /api/tasks/{task_id}/work_items
-
-{
-  "items": [
-    { "sequence": 1, "title": "DB 表", "description": "..." },
-    { "sequence": 2, "title": "API", "description": "..." }
-  ],
-  "planner_session_id": "uuid-..."
-}
-```
-
-#### `POST /api/work_items/{id}/claim` Writer 抢 lock
-
-```http
-POST /api/work_items/{id}/claim
-
-{
-  "agent_role": "backend-engineer",
-  "session_id": "claude-session-uuid-..."
-}
-```
-
-→ `200 OK`
-```json
-{
-  "lock_acquired": true,
-  "lock_token": "abc123",          // 用于后续 heartbeat
-  "expires_at": "..."
-}
-```
-
-→ `409 Conflict`（lock 被占）
+错误响应：
 ```json
 {
   "error": {
     "code": "WRITER_LOCK_HELD",
-    "message": "writer 正在写其他 work item",
-    "detail": {
-      "current_holder": "writer-session-...",
-      "work_item_id": "..."
-    }
+    "message": "...",
+    "detail": {}
   }
 }
 ```
 
-#### `POST /api/work_items/{id}/heartbeat` Writer 心跳
+WebSocket 单端点 `/ws`，双向消息。
 
+---
+
+## 2. Tasks
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `POST` | `/api/tasks` | 创建任务（自动进入 aligning 阶段） |
+| `GET` | `/api/tasks` | 列表（支持 status / group_id / limit 过滤） |
+| `GET` | `/api/tasks/{id}` | 详情（含 work_items + 最近消息） |
+| `PATCH` | `/api/tasks/{id}` | 改标题/描述/config |
+| `POST` | `/api/tasks/{id}/abort` | 终止 |
+| `DELETE` | `/api/tasks/{id}` | 删除（级联） |
+
+### 创建任务
 ```http
-POST /api/work_items/{id}/heartbeat
-X-Lock-Token: abc123
+POST /api/tasks
+{
+  "title": "实现用户登录",
+  "description": "支持邮箱+密码登录，JWT 签发，refresh token",
+  "workspace_path": "D:\\my-project",
+  "group_id": "software-dev",
+  "config": {
+    "quorum": 2,
+    "reviewer_timeout_minutes": 30,
+    "auto_approve_on_timeout": false
+  }
+}
 ```
+→ `201` 返回 task，status=pending，coordinator 自动开启 aligning
 
-→ `204 No Content`
+---
 
-#### `POST /api/work_items/{id}/release` Writer 主动释放（异常中断）
+## 3. Work Items
 
-→ `204 No Content`
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `POST` | `/api/tasks/{task_id}/work_items` | architect 批量创建 |
+| `GET` | `/api/work_items/{id}` | 详情（含 messages） |
+| `PATCH` | `/api/work_items/{id}` | 改标题/描述 |
+| `POST` | `/api/work_items/{id}/claim` | Writer 抢锁 |
+| `POST` | `/api/work_items/{id}/heartbeat` | 心跳 |
+| `POST` | `/api/work_items/{id}/release` | 主动释放 |
+| `POST` | `/api/work_items/{id}/commit` | 提交 commit（触发 review） |
+| `POST` | `/api/work_items/{id}/summary` | 提交阶段总结 |
+| `POST` | `/api/work_items/{id}/abort` | 中止 |
+| `GET` | `/api/work_items/{id}/diff` | 取最近 commit 的 file diffs |
 
-#### `POST /api/work_items/{id}/commit` Writer 提交
+### Claim
+```http
+POST /api/work_items/{id}/claim
+{
+  "agent_profile_id": "backend-impl",
+  "session_id": "claude-session-uuid"
+}
+```
+→ `200` 返回 `{ "lock_token": "..." }`
+→ `409 WRITER_LOCK_HELD` 如果被占
 
+### Commit
 ```http
 POST /api/work_items/{id}/commit
-X-Lock-Token: abc123
+X-Lock-Token: <token>
 
 {
-  "what": "创建 users 表和 alembic migration",
-  "why": "为登录功能提供持久化",
-  "how": "用 SQLAlchemy 2.x 声明式，password 字段用 argon2 hash",
+  "what": "创建 users 表",
+  "why": "持久化用户",
+  "how": "SQLAlchemy 2.x + argon2 hash",
   "files_changed": [
     {
       "path": "app/models/user.py",
       "action": "created",
-      "diff": "@@ ... @@\n+class User(Base):\n+..."
+      "diff": "@@ ... @@\n+..."
     }
   ],
+  "commit_sha": "abc123...",        // 可选，writer 已 git commit
   "cost_usd": 0.12,
   "duration_ms": 45000
 }
 ```
+→ `201` 返回 message + 触发 reviewer
 
-→ `201 Created`
-```json
-{
-  "commit_id": "uuid-...",
-  "work_item_status": "review",
-  "next_action": "等待 reviewer 评审"
-}
-```
-
-#### `POST /api/work_items/{id}/comments` Reviewer/任意角色发评论
-
+### Summary
 ```http
-POST /api/work_items/{id}/comments
-
+POST /api/work_items/{id}/summary
+X-Lock-Token: <token>
 {
-  "session_id": "claude-session-uuid-...",
-  "author_role": "reviewer-security",
-  "verdict": "request_changes",
-  "severity": "high",
-  "text": "password 字段缺少 unique 约束；argon2 应该是 hash 函数名而不是 hash 算法；缺少 rate limit"
+  "summary": "WI-3 完成。创建 users 表，3 个字段... 决策：用 argon2id（更安全）。已知风险：..."
 }
 ```
-
-→ `201 Created`
-```json
-{
-  "comment_id": "...",
-  "vote_tally": { "approve_count": 1, "reject_count": 1, "block_count": 0 },
-  "work_item_status": "writing"   // 因为有 request_changes
-}
-```
-
-#### `GET /api/work_items/{id}/diff` 拿当前 commit 的 diff
-
-→ `200 OK`
-```json
-{
-  "commit_id": "...",
-  "files": [
-    {
-      "path": "app/models/user.py",
-      "old_content": null,
-      "new_content": "class User(Base):\n...",
-      "diff_unified": "@@ ... @@\n+..."
-    }
-  ]
-}
-```
+→ 状态从 summarizing → done
 
 ---
 
-### 1.3 Agents
+## 4. Messages（核心）
 
-#### `GET /api/agents` 当前活跃 agent 列表
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/messages` | 按 task_id / work_item_id 列出 |
+| `POST` | `/api/messages` | 发消息（用户或 agent 都用） |
+| `GET` | `/api/messages/{id}` | 详情（含 attachments） |
+| `PATCH` | `/api/messages/{id}` | 改 content（5min 内只能改自己发的） |
+| `DELETE` | `/api/messages/{id}` | 删除（软删，加 deleted_at） |
 
-→ `200 OK`
-```json
-{
-  "agents": [
-    {
-      "role": "writer",
-      "agent_name": "backend-engineer",
-      "session_id": "claude-session-uuid-...",
-      "cwd": "D:\\my-project",
-      "is_active": true,
-      "current_work_item_id": "...",
-      "last_active_at": "...",
-      "total_cost_usd": 1.45
-    },
-    {
-      "role": "reviewer-security",
-      "session_id": "...",
-      "is_active": true,
-      "last_active_at": "..."
-    }
-  ]
-}
-```
-
-#### `GET /api/agents/{session_id}/messages` 拉取 agent 的历史消息
-
-→ `200 OK`（用于刷新页面后恢复）
-
-#### `POST /api/agents/{session_id}/interrupt` 中断当前生成
-
-→ `200 OK`
-
----
-
-### 1.4 健康检查 / 元信息
-
-#### `GET /api/health`
-
-→ `200 OK`
-```json
-{
-  "status": "ok",
-  "version": "0.1.0",
-  "writer_lock_held": true,
-  "active_agents": 4,
-  "claude_exe_count": 4,
-  "db_wal_size_mb": 2.3,
-  "total_cost_usd": 12.45,
-  "uptime_seconds": 3600
-}
-```
-
-#### `GET /api/settings` / `PUT /api/settings`
-
+### 发消息
 ```http
-GET /api/settings
-→ 200 OK
+POST /api/messages
 {
-  "quorum": 2,
-  "reviewer_count": 3,
-  "reviewer_timeout_minutes": 30,
-  "lock_ttl_seconds": 300,
-  "heartbeat_interval_seconds": 30,
-  "auto_approve_on_timeout": false,
-  "veto_roles": ["reviewer-security"]
+  "task_id": "uuid",
+  "work_item_id": "uuid",            // 二选一
+  "type": "text" | "instruction" | "clarification" | "approval"
+        | "alignment" | "plan" | "summary" | "commit_ref" | "decision" | "system",
+  "content": "请用 PostgreSQL 而不是 SQLite",
+  "mentions": ["backend-impl", "architect"],
+  "attachments": [
+    {
+      "title": "用户系统设计文档",
+      "url": "https://...",
+      "kind": "doc"
+    }
+  ],
+  "parent_id": "uuid-of-message-being-replied-to",
+  "interrupt": false,
+  "commit_sha": "abc",              // 当 type=commit_ref
+  "decision_verdict": "approve",   // 当 type=decision
+  "decision_severity": "normal"
+}
+```
+→ `201` 返回 message
+→ 后端：写入 DB + WS 广播 + @mention 唤醒 + events 审计
+→ 如果 `author_id == "user"` 且 `type == "instruction"` → 标记 `pending_user_change`
+
+### 列消息（分页）
+```http
+GET /api/messages?task_id=xxx&limit=50&after=2026-07-03T01:00:00Z
+```
+→ cursor-based 分页（用 created_at）
+
+---
+
+## 5. Agents（profile + session）
+
+### Profile
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/agents` | 列所有 agent profile |
+| `POST` | `/api/agents` | 创建 custom agent |
+| `GET` | `/api/agents/{id}` | profile 详情 |
+| `PATCH` | `/api/agents/{id}` | 改 custom agent（不可改 builtin） |
+| `DELETE` | `/api/agents/{id}` | 删除 custom agent |
+| `POST` | `/api/agents/{id}/import-prompt` | 从 .md 文件导入 system_prompt |
+
+### 创建 custom
+```http
+POST /api/agents
+{
+  "id": "custom-data-scientist",
+  "display_name": "数据科学家",
+  "role": "custom",
+  "backend": "claude-code",
+  "capabilities": ["python", "pandas", "ml"],
+  "git_user_name": "Data Scientist (custom)",
+  "git_user_email": "claude@anthropic.com",
+  "system_prompt": "你是一位数据科学 agent...",
+  "avatar_emoji": "📊",
+  "color": "#10b981"
+}
+```
+
+### Session
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/agents/{profile_id}/sessions` | 列历史 session |
+| `POST` | `/api/agents/{profile_id}/sessions/wake` | 手动唤醒（拼 prompt 注入新消息） |
+| `POST` | `/api/agents/{profile_id}/interrupt` | 中断当前输出 |
+| `POST` | `/api/agents/{profile_id}/sessions/{session_id}/shutdown` | 关闭 session |
+| `GET` | `/api/sessions/{id}/stream` | SSE 流（agent 输出） |
+
+---
+
+## 6. Groups
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/groups` | 列所有组 |
+| `POST` | `/api/groups` | 创建组 |
+| `GET` | `/api/groups/{id}` | 详情（含成员） |
+| `PATCH` | `/api/groups/{id}` | 改名 / 描述 |
+| `DELETE` | `/api/groups/{id}` | 删除（仅非 builtin） |
+| `POST` | `/api/groups/{id}/members` | 添加 agent（profile_id + role_in_group） |
+| `DELETE` | `/api/groups/{id}/members/{agent_id}` | 移除 |
+| `PATCH` | `/api/groups/{id}/members/{agent_id}` | 调整 role_in_group |
+
+### 添加成员
+```http
+POST /api/groups/software-dev/members
+{
+  "agent_profile_id": "custom-data-scientist",
+  "role_in_group": "specialist"
 }
 ```
 
 ---
 
-## 2. WebSocket 协议
+## 7. Decisions（reviewer 投票）
 
-### 2.1 连接
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/work_items/{id}/decisions` | 列投票 |
+| `POST` | `/api/work_items/{id}/decisions` | 投票（也通过 messages + decision 类型） |
+
+reviewer 投票**首选通过 POST /api/messages**（type=decision）走统一消息流。`POST /api/decisions` 是快捷方式，最终都生成同一条 message + decision 记录。
+
+---
+
+## 8. Git Commits
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/workspaces/{path}/commits` | 列某 workspace 的 git log（带作者角色） |
+| `GET` | `/api/commits/{sha}` | commit 详情 |
+| `GET` | `/api/commits/{sha}/diff` | commit 的完整 diff |
+| `POST` | `/api/workspaces/{path}/commits` | 触发 agent commit（让 writer 提交改动） |
+
+---
+
+## 9. Health / Settings / Events
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/health` | 健康检查（lock 状态、agent 数、cost） |
+| `GET` | `/api/settings` | 全局配置 |
+| `PATCH` | `/api/settings` | 改配置 |
+| `GET` | `/api/events?task_id=xxx` | 事件日志（用于审计 / 重放） |
+
+---
+
+## 10. WebSocket
+
+### 10.1 连接
 
 ```
 ws://localhost:8000/ws
 ```
 
-连接后客户端**必须**先发 `subscribe` 消息声明订阅范围。
-
-### 2.2 客户端 → 服务端
-
-#### 订阅任务
+### 10.2 客户端 → 服务端
 
 ```json
-{ "type": "subscribe", "task_id": "uuid-..." }
-```
+// 订阅某 task 的所有事件
+{ "type": "subscribe", "task_id": "uuid" }
 
-#### 取消订阅
-
-```json
-{ "type": "unsubscribe", "task_id": "uuid-..." }
-```
-
-#### 订阅全局事件
-
-```json
+// 订阅全局
 { "type": "subscribe_all" }
-```
 
-#### 中断 agent
+// 取消订阅
+{ "type": "unsubscribe", "task_id": "uuid" }
 
-```json
-{
-  "type": "interrupt",
-  "agent_role": "writer",
-  "reason": "用户手动取消"
-}
-```
+// 中断 agent
+{ "type": "interrupt", "agent_profile_id": "backend-impl", "reason": "用户主动" }
 
-#### 心跳（保活）
-
-```json
+// 心跳
 { "type": "ping" }
 ```
-→ 服务端回 `{ "type": "pong", "ts": "..." }`
 
----
+### 10.3 服务端 → 客户端
 
-### 2.3 服务端 → 客户端
-
-#### Agent 流式输出
-
+#### 消息流
 ```json
 {
-  "type": "agent_stream",
-  "agent_role": "writer",
-  "session_id": "uuid-...",
-  "work_item_id": "uuid-...",
-  "delta_type": "text",           // "text" | "thinking" | "tool_use" | "tool_result"
-  "delta": "...",                  // 增量文本或工具调用 JSON
-  "ts": "..."
-}
-```
-
-> **注意**：因为 MiniMax 等非官方端点不发 `content_block_delta`，前端需要兼容两种模式：
-> - `delta_type="text"` + 完整 `delta` 字符串（一次发整段）
-> - 或 `delta_type="text"` + 增量片段（真流式）
-
-#### Commit 创建
-
-```json
-{
-  "type": "commit_created",
-  "work_item_id": "uuid-...",
-  "commit": {
-    "id": "uuid-...",
-    "sequence": 1,
-    "what": "...",
-    "why": "...",
-    "how": "...",
-    "files_changed": [...],
-    "cost_usd": 0.12,
+  "type": "message_created",
+  "message": {
+    "id": "uuid",
+    "task_id": "...",
+    "work_item_id": "...",
+    "author_id": "backend-impl",
+    "author_type": "agent",
+    "type": "text",
+    "content": "...",
+    "mentions": ["..."],
+    "attachments": [...],
     "created_at": "..."
   }
 }
 ```
 
-#### Comment 创建
-
+#### Agent 流式输出
 ```json
 {
-  "type": "comment_created",
-  "comment": {
-    "id": "uuid-...",
-    "work_item_id": "uuid-...",
-    "commit_id": "uuid-...",
-    "author_role": "reviewer-security",
-    "verdict": "request_changes",
-    "severity": "high",
-    "text": "..."
-  },
-  "vote_tally": { "approve_count": 1, "reject_count": 1, "block_count": 0 }
+  "type": "agent_stream",
+  "agent_profile_id": "backend-impl",
+  "session_id": "uuid",
+  "work_item_id": "uuid",
+  "delta_type": "text" | "thinking" | "tool_use" | "tool_result",
+  "delta": "...",
+  "ts": "..."
 }
 ```
 
-#### Writer Lock 状态变化
-
-```json
-{
-  "type": "writer_changed",
-  "new_holder": {
-    "agent_role": "backend-engineer",
-    "session_id": "uuid-...",
-    "work_item_id": "uuid-...",
-    "locked_at": "..."
-  }
-}
-```
-
-或释放：
-```json
-{
-  "type": "writer_changed",
-  "new_holder": null,
-  "reason": "committed"   // 或 "aborted" / "timeout"
-}
-```
-
-#### Work Item 状态推进
-
+#### 阶段状态变化
 ```json
 {
   "type": "work_item_status",
-  "work_item_id": "uuid-...",
-  "status": "review",
-  "previous_status": "writing",
+  "work_item_id": "uuid",
+  "status": "reviewing",
+  "previous_status": "executing",
   "reason": "writer committed"
 }
 ```
 
-或：
+#### Writer Lock 状态
 ```json
 {
-  "type": "work_item_status",
-  "work_item_id": "uuid-...",
-  "status": "done",
-  "vote_tally": { "approve_count": 3, "reject_count": 0, "block_count": 0 }
+  "type": "writer_changed",
+  "new_holder": {
+    "agent_profile_id": "backend-impl",
+    "session_id": "uuid",
+    "work_item_id": "uuid"
+  }
+}
+```
+或释放：`"new_holder": null, "reason": "committed" | "aborted" | "timeout"`
+
+#### 决策汇总更新
+```json
+{
+  "type": "decision_recorded",
+  "work_item_id": "uuid",
+  "decision": {...},
+  "vote_tally": { "approve_count": 2, "reject_count": 1, "block_count": 0 }
+}
+```
+
+#### Quorum 达成
+```json
+{
+  "type": "quorum_reached",
+  "work_item_id": "uuid",
+  "next_status": "summarizing"
 }
 ```
 
 #### Agent 异常
-
 ```json
 {
   "type": "agent_crashed",
-  "agent_role": "writer",
-  "session_id": "uuid-...",
-  "error": "ProcessError: ...",
-  "work_item_id": "uuid-...",
-  "ts": "..."
+  "agent_profile_id": "...",
+  "session_id": "...",
+  "error": "...",
+  "work_item_id": "..."
 }
 ```
 
 #### Cost 更新
-
 ```json
 {
   "type": "cost_update",
-  "session_id": "uuid-...",
+  "agent_profile_id": "...",
+  "session_id": "...",
   "delta_usd": 0.023,
-  "total_usd": 0.45,
-  "ts": "..."
+  "total_usd": 0.45
 }
 ```
 
-#### 心跳响应
-
+#### 心跳
 ```json
 { "type": "pong", "ts": "..." }
 ```
 
 ---
 
-## 3. 错误码
+## 11. 错误码
 
 | 错误码 | HTTP | 含义 |
 |---|---|---|
-| `WRITER_LOCK_HELD` | 409 | 另一个 writer 持锁 |
-| `WRITER_LOCK_LOST` | 410 | 心跳超时，lock 已失效 |
-| `WORK_ITEM_NOT_FOUND` | 404 | work_item 不存在 |
-| `WORK_ITEM_WRONG_STATUS` | 409 | 当前状态不允许此操作（如已 done 的 WI 不能再 claim）|
-| `SESSION_NOT_FOUND` | 404 | session_id 不存在 |
-| `SESSION_FILE_LOCKED` | 423 | Claude session 文件被其他进程持有 |
-| `QUORUM_NOT_REACHED` | 425 | 评审未达 quorum |
-| `RATE_LIMITED` | 429 | LLM provider 限流 |
-| `COST_BUDGET_EXCEEDED` | 402 | 超出当日成本预算 |
+| `WRITER_LOCK_HELD` | 409 | 别的 writer 持锁 |
+| `WRITER_LOCK_LOST` | 410 | 心跳超时，锁失效 |
+| `WORK_ITEM_NOT_FOUND` | 404 | WI 不存在 |
+| `WORK_ITEM_WRONG_STATUS` | 409 | 状态不允许此操作 |
+| `MESSAGE_NOT_FOUND` | 404 | message 不存在 |
+| `AGENT_PROFILE_NOT_FOUND` | 404 | profile 不存在 |
+| `AGENT_PROFILE_BUILTIN` | 403 | 不能改 / 删 builtin |
+| `GROUP_NOT_FOUND` | 404 | group 不存在 |
+| `SESSION_FILE_LOCKED` | 423 | Claude session 文件被占 |
+| `BACKEND_NOT_REGISTERED` | 501 | 指定 backend 没实现 |
+| `RATE_LIMITED` | 429 | LLM 限流 |
+| `COST_BUDGET_EXCEEDED` | 402 | 超当日成本预算 |
 
 ---
 
-## 4. 鉴权
-
-MVP 阶段：**无鉴权**（本机单用户）。所有 `/api/*` 和 `/ws` 监听 `127.0.0.1`。
-
-Tauri 打包后，监听 `tauri://localhost`（仅本机访问）。
-
-未来要扩展为团队使用时，加 JWT bearer token（FastAPI Depends）。
-
----
-
-## 5. 版本与兼容
-
-- URL 路径不加版本前缀（MVP 阶段）
-- 后续破坏性变更走 `/api/v2/*`
-- WS 消息格式：所有消息加 `"v": 1` 字段，破坏性变更时 +1
-
----
-
-## 6. TypeScript 共享类型（前端用）
+## 12. TypeScript 共享类型
 
 ```typescript
 // frontend/src/lib/types.ts
 
 export type TaskStatus = "pending" | "in_progress" | "done" | "aborted";
 export type WorkItemStatus =
-  | "pending" | "writing" | "review" | "done" | "aborted" | "replan";
+  | "pending" | "aligning" | "planned" | "executing"
+  | "reviewing" | "summarizing" | "done" | "aborted" | "replan";
+
+export type MessageType =
+  | "text" | "instruction" | "clarification" | "approval"
+  | "alignment" | "plan" | "summary" | "commit_ref" | "decision" | "system";
+
+export type AgentRole = "user" | "facilitator" | "planner" | "writer" | "reviewer" | "custom";
 export type Verdict = "approve" | "request_changes" | "comment" | "block";
 export type Severity = "low" | "normal" | "high" | "block";
+export type GroupRole = "lead" | "member" | "specialist";
+export type Backend = "claude-code" | "codex" | "opencode";
 
 export interface Task {
   id: string;
   title: string;
   description: string;
   workspace_path: string;
+  group_id: string;
   status: TaskStatus;
-  config: TaskConfig;
-  total_cost_usd: number;
+  created_by: string;
   created_at: string;
   updated_at: string;
+  config: TaskConfig;
+  total_cost_usd: number;
   work_items?: WorkItem[];
 }
 
 export interface TaskConfig {
   quorum: number;
-  reviewer_count: number;
   reviewer_timeout_minutes: number;
+  auto_approve_on_timeout: boolean;
+  reviewer_pool?: string[];
   veto_roles?: string[];
-  auto_approve_on_timeout?: boolean;
 }
 
 export interface WorkItem {
@@ -563,83 +463,154 @@ export interface WorkItem {
   title: string;
   description: string;
   status: WorkItemStatus;
-  current_writer_role?: string;
+  current_writer_profile_id?: string;
   current_writer_session_id?: string;
   locked_at?: string;
-  commits?: Commit[];
-  comments?: Comment[];
-  vote_tally?: VoteTally;
-}
-
-export interface Commit {
-  id: string;
-  work_item_id: string;
-  session_id: string;
-  sequence: number;
-  what: string;
-  why: string;
-  how: string;
-  files_changed: FileChange[];
-  cost_usd: number;
-  duration_ms: number;
-  created_at: string;
-}
-
-export interface FileChange {
-  path: string;
-  action: "created" | "modified" | "deleted";
-  diff?: string;
-  new_content?: string;
-  old_content?: string;
-}
-
-export interface Comment {
-  id: string;
-  work_item_id: string;
-  commit_id?: string;
-  session_id: string;
-  author_role: string;
-  verdict: Verdict;
-  severity: Severity;
-  text: string;
-  addressed: boolean;
-  created_at: string;
-}
-
-export interface VoteTally {
-  work_item_id: string;
+  lock_heartbeat_at?: string;
+  planned_by_session_id?: string;
+  started_at?: string;
+  finished_at?: string;
   approve_count: number;
   reject_count: number;
   block_count: number;
-  comment_count: number;
-  last_updated_at: string;
+  messages?: Message[];
 }
 
-// WebSocket 消息
-export type WsMessage =
+export interface Message {
+  id: string;
+  task_id?: string;
+  work_item_id?: string;
+  author_id: string;
+  author_type: "user" | "agent" | "system";
+  type: MessageType;
+  content: string;
+  mentions: string[];
+  attachments: Attachment[];
+  parent_id?: string;
+  thread_root_id?: string;
+  interrupt: boolean;
+  pending_user_change: boolean;
+  commit_sha?: string;
+  decision_verdict?: Verdict;
+  decision_severity?: Severity;
+  created_at: string;
+}
+
+export interface Attachment {
+  id: string;
+  title: string;
+  url: string;
+  kind: "doc" | "diff" | "commit" | "external" | "image";
+  size_hint?: number;
+}
+
+export interface AgentProfile {
+  id: string;
+  display_name: string;
+  role: AgentRole;
+  backend: Backend;
+  capabilities: string[];
+  git_user_name: string;
+  git_user_email: string;
+  system_prompt: string;
+  is_builtin: boolean;
+  is_active: boolean;
+  avatar_emoji?: string;
+  color?: string;
+  description?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentGroup {
+  id: string;
+  name: string;
+  description: string;
+  scenario: string;
+  icon?: string;
+  is_builtin: boolean;
+  created_at: string;
+  memberships: Array<{
+    agent_profile_id: string;
+    role_in_group: GroupRole;
+    agent?: AgentProfile;
+  }>;
+}
+
+export interface AgentSession {
+  id: string;
+  agent_profile_id: string;
+  session_id: string;
+  cwd: string;
+  task_id?: string;
+  is_active: boolean;
+  is_streaming: boolean;
+  last_active_at: string;
+  total_cost_usd: number;
+}
+
+export interface Decision {
+  id: string;
+  work_item_id: string;
+  commit_sha?: string;
+  reviewer_profile_id: string;
+  reviewer_session_id: string;
+  verdict: Verdict;
+  severity: Severity;
+  text: string;
+  created_at: string;
+}
+
+export interface GitCommit {
+  sha: string;
+  workspace_path: string;
+  agent_profile_id: string;
+  agent_session_id: string;
+  work_item_id?: string;
+  author_name: string;
+  author_email: string;
+  message: string;
+  files_changed: Array<{ path: string; additions?: number; deletions?: number }>;
+  committed_at: string;
+}
+
+// WebSocket 客户端 → 服务端
+export type WsClientMessage =
   | { type: "subscribe"; task_id: string }
   | { type: "unsubscribe"; task_id: string }
   | { type: "subscribe_all" }
-  | { type: "interrupt"; agent_role: string; reason?: string }
-  | { type: "ping" }
-  | { type: "pong"; ts: string }
-  | { type: "agent_stream"; agent_role: string; session_id: string;
+  | { type: "interrupt"; agent_profile_id: string; reason?: string }
+  | { type: "ping" };
+
+// WebSocket 服务端 → 客户端
+export type WsServerMessage =
+  | { type: "message_created"; message: Message }
+  | { type: "agent_stream"; agent_profile_id: string; session_id: string;
       work_item_id?: string; delta_type: string; delta: string; ts: string }
-  | { type: "commit_created"; work_item_id: string; commit: Commit }
-  | { type: "comment_created"; comment: Comment; vote_tally: VoteTally }
-  | { type: "writer_changed"; new_holder: WriterHolder | null; reason?: string }
   | { type: "work_item_status"; work_item_id: string;
-      status: WorkItemStatus; previous_status?: WorkItemStatus;
-      vote_tally?: VoteTally; reason?: string }
-  | { type: "agent_crashed"; agent_role: string; session_id: string;
+      status: WorkItemStatus; previous_status?: WorkItemStatus; reason?: string }
+  | { type: "writer_changed"; new_holder: WriterHolder | null; reason?: string }
+  | { type: "decision_recorded"; work_item_id: string;
+      decision: Decision; vote_tally: { approve: number; reject: number; block: number } }
+  | { type: "quorum_reached"; work_item_id: string; next_status: WorkItemStatus }
+  | { type: "agent_crashed"; agent_profile_id: string; session_id: string;
       error: string; work_item_id?: string; ts: string }
-  | { type: "cost_update"; session_id: string; delta_usd: number;
-      total_usd: number; ts: string };
+  | { type: "cost_update"; agent_profile_id: string; session_id: string;
+      delta_usd: number; total_usd: number }
+  | { type: "pong"; ts: string };
 
 export interface WriterHolder {
-  agent_role: string;
+  agent_profile_id: string;
   session_id: string;
   work_item_id: string;
   locked_at: string;
 }
 ```
+
+---
+
+## 13. 鉴权
+
+MVP：**无鉴权**（本机单用户）。所有 `/api/*` 和 `/ws` 监听 `127.0.0.1`。
+
+Tauri 打包后用 `tauri://localhost`。未来扩展团队用 JWT bearer token。
