@@ -1,0 +1,68 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg
+
+# uv
+.venv/
+venv/
+ENV/
+
+# Distribution
+build/
+dist/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project: SQLite databases
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Project: logs
+logs/
+*.log
+
+# Project: agent session artifacts
+.sessions/
+
+# Project: Tauri
+src-tauri/target/
+
+# Node
+node_modules/
+dist/
+*.local
+.pnpm-store/
+
+# Frontend build
+frontend/dist/
+frontend/.vite/
+
+# Claude Code local
+.claude/
+!claude_sdk_docs/
