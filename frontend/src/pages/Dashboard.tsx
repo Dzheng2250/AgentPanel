@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useTaskStore } from '../stores/useTaskStore';
 import { useAgentStore } from '../stores/useAgentStore';
 import { useWebSocket } from '../hooks/useWebSocket';
@@ -7,7 +7,7 @@ import type { Task } from '../types';
 
 export function Dashboard() {
   useWebSocket();
-  const { tasks, fetchAll, create, loading, error } = useTaskStore();
+  const { tasks, fetchAll, create, remove, abort, loading, error } = useTaskStore();
   const { groups, fetchGroups } = useAgentStore();
 
   const [showCreate, setShowCreate] = useState(false);
@@ -90,37 +90,77 @@ export function Dashboard() {
         </div>
       ) : (
         <div className="grid gap-3">
-          {tasks.map(t => <TaskCard key={t.id} task={t} />)}
+          {tasks.map(t => <TaskCard key={t.id} task={t} onDelete={remove} onAbort={abort} />)}
         </div>
       )}
     </div>
   );
 }
 
-function TaskCard({ task }: { task: Task }) {
+function TaskCard({ task, onDelete, onAbort }: {
+  task: Task;
+  onDelete: (id: string) => Promise<void>;
+  onAbort: (id: string) => Promise<void>;
+}) {
   const group = useAgentStore(s => s.groups.find(g => g.id === task.group_id));
+  const navigate = useNavigate();
+
+  const handleDelete = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!confirm(`删除任务 "${task.title}"?\n这将一并删除其下所有 work items 和消息。`)) return;
+    onDelete(task.id).catch(err => alert(`删除失败: ${err.message}`));
+  };
+
+  const handleAbort = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!confirm(`终止任务 "${task.title}"?`)) return;
+    onAbort(task.id).catch(err => alert(`终止失败: ${err.message}`));
+  };
+
   return (
-    <Link to={`/tasks/${task.id}`} className="card hover:border-slate-700 transition-colors block">
-      <div className="flex justify-between items-start">
-        <div>
-          <h3 className="text-slate-100 font-medium">{task.title}</h3>
-          <p className="text-slate-500 text-sm mt-1 line-clamp-2">{task.description}</p>
+    <div className="relative group">
+      <Link to={`/tasks/${task.id}`} className="card hover:border-slate-700 transition-colors block">
+        <div className="flex justify-between items-start">
+          <div>
+            <h3 className="text-slate-100 font-medium">{task.title}</h3>
+            <p className="text-slate-500 text-sm mt-1 line-clamp-2">{task.description}</p>
+          </div>
+          <span className={`badge ${
+            task.status === 'done' ? 'bg-green-900 text-green-300' :
+            task.status === 'in_progress' ? 'bg-blue-900 text-blue-300' :
+            task.status === 'aborted' ? 'bg-red-900 text-red-300' :
+            'bg-slate-800 text-slate-400'
+          }`}>
+            {task.status}
+          </span>
         </div>
-        <span className={`badge ${
-          task.status === 'done' ? 'bg-green-900 text-green-300' :
-          task.status === 'in_progress' ? 'bg-blue-900 text-blue-300' :
-          task.status === 'aborted' ? 'bg-red-900 text-red-300' :
-          'bg-slate-800 text-slate-400'
-        }`}>
-          {task.status}
-        </span>
+        <div className="mt-3 flex gap-4 text-xs text-slate-500">
+          <span>📁 {task.workspace_path}</span>
+          <span>🛠️ {group?.icon} {group?.name || task.group_id}</span>
+          <span>💰 ${task.total_cost_usd.toFixed(4)}</span>
+          <span>🕐 {new Date(task.created_at).toLocaleString()}</span>
+        </div>
+      </Link>
+      <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+        {task.status !== 'aborted' && task.status !== 'done' && (
+          <button
+            onClick={handleAbort}
+            className="text-xs px-2 py-1 bg-yellow-900/80 hover:bg-yellow-800 text-yellow-100 rounded"
+            title="终止"
+          >
+            ⏸ 终止
+          </button>
+        )}
+        <button
+          onClick={handleDelete}
+          className="text-xs px-2 py-1 bg-red-900/80 hover:bg-red-800 text-red-100 rounded"
+          title="删除任务（不可恢复）"
+        >
+          🗑 删除
+        </button>
       </div>
-      <div className="mt-3 flex gap-4 text-xs text-slate-500">
-        <span>📁 {task.workspace_path}</span>
-        <span>🛠️ {group?.icon} {group?.name || task.group_id}</span>
-        <span>💰 ${task.total_cost_usd.toFixed(4)}</span>
-        <span>🕐 {new Date(task.created_at).toLocaleString()}</span>
-      </div>
-    </Link>
+    </div>
   );
 }

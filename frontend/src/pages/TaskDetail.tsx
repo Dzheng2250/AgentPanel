@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useNavigate } from 'react-router-dom';
 import { useTaskStore } from '../stores/useTaskStore';
 import { useAgentStore } from '../stores/useAgentStore';
 import { useWebSocket } from '../hooks/useWebSocket';
@@ -37,8 +37,9 @@ const STATUS_LABELS: Record<WorkItem['status'], string> = {
 export function TaskDetail() {
   useWebSocket();
   const { taskId } = useParams<{ taskId: string }>();
-  const { current, fetchOne } = useTaskStore();
+  const { current, fetchOne, abort, remove } = useTaskStore();
   const { profiles, fetchProfiles } = useAgentStore();
+  const navigate = useNavigate();
   const [content, setContent] = useState('');
   const [mentions, setMentions] = useState<string[]>([]);
   const [showMentions, setShowMentions] = useState(false);
@@ -65,6 +66,27 @@ export function TaskDetail() {
     }
   };
 
+  const onAbort = async () => {
+    if (!taskId) return;
+    if (!confirm(`终止任务 "${current?.task.title}"?`)) return;
+    try {
+      await abort(taskId);
+    } catch (e: any) {
+      alert(`终止失败: ${e.message}`);
+    }
+  };
+
+  const onDelete = async () => {
+    if (!taskId) return;
+    if (!confirm(`删除任务 "${current?.task.title}"?\n这将一并删除其下所有 work items 和消息。\n此操作不可恢复。`)) return;
+    try {
+      await remove(taskId);
+      navigate('/tasks');
+    } catch (e: any) {
+      alert(`删除失败: ${e.message}`);
+    }
+  };
+
   if (!current) {
     return <div className="p-6 text-slate-500">加载中...</div>;
   }
@@ -80,8 +102,30 @@ export function TaskDetail() {
       {/* Left: timeline + composer */}
       <div className="flex-1 flex flex-col border-r border-slate-800">
         <div className="px-6 py-4 border-b border-slate-800">
-          <h1 className="text-xl font-bold text-slate-100">{current.task.title}</h1>
-          <p className="text-slate-500 text-sm mt-1">{current.task.description}</p>
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex-1 min-w-0">
+              <h1 className="text-xl font-bold text-slate-100">{current.task.title}</h1>
+              <p className="text-slate-500 text-sm mt-1">{current.task.description}</p>
+            </div>
+            <div className="flex gap-2 flex-shrink-0">
+              {current.task.status !== 'aborted' && current.task.status !== 'done' && (
+                <button
+                  onClick={onAbort}
+                  className="text-xs px-3 py-1.5 bg-yellow-900/60 hover:bg-yellow-800 text-yellow-100 rounded"
+                  title="终止任务"
+                >
+                  ⏸ 终止
+                </button>
+              )}
+              <button
+                onClick={onDelete}
+                className="text-xs px-3 py-1.5 bg-red-900/60 hover:bg-red-800 text-red-100 rounded"
+                title="删除任务（不可恢复）"
+              >
+                🗑 删除
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="flex-1 overflow-auto p-6 space-y-3">

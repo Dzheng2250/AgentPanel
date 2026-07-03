@@ -82,6 +82,55 @@ class GroupOut(BaseModel):
     members: list[dict[str, Any]] = []
 
 
+class GroupCreate(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    scenario: str = "custom"
+    icon: str | None = None
+    members: list[str] = Field(default_factory=list)  # agent_profile_id 列表
+
+
+@router.post("/groups", response_model=GroupOut, status_code=201)
+async def create_group(body: GroupCreate, session: AsyncSession = Depends(get_session)):
+    repo = GroupRepo(session)
+    existing = await repo.get(body.id)
+    if existing:
+        raise HTTPException(409, f"group '{body.id}' already exists")
+    g = await repo.upsert_group(
+        id=body.id,
+        name=body.name,
+        description=body.description,
+        scenario=body.scenario,
+        icon=body.icon,
+        is_builtin=False,
+    )
+    for aid in body.members:
+        await repo.add_member(group_id=body.id, agent_profile_id=aid)
+    await session.commit()
+    members = await repo.get_members(g.id)
+    return GroupOut(
+        id=g.id, name=g.name, description=g.description,
+        scenario=g.scenario, icon=g.icon, is_builtin=g.is_builtin,
+        members=[
+            {"agent_profile_id": p.id, "role_in_group": m.role_in_group,
+             "display_name": p.display_name, "avatar_emoji": p.avatar_emoji}
+            for m, p in members
+        ],
+    )
+
+
+@router.delete("/groups/{group_id}", status_code=204)
+async def delete_group(group_id: str, session: AsyncSession = Depends(get_session)):
+    repo = GroupRepo(session)
+    if await repo.get(group_id) is None:
+        raise HTTPException(404, "group not found")
+    ok = await repo.delete_group(group_id, allow_builtin=False)
+    if not ok:
+        raise HTTPException(400, "cannot delete builtin group")
+    await session.commit()
+
+
 @router.get("/profiles", response_model=list[ProfileOut])
 async def list_profiles(
     role: str | None = None,

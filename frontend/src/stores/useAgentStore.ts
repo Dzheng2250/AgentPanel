@@ -10,6 +10,8 @@ interface AgentState {
   fetchGroups: () => Promise<void>;
   createProfile: (body: Parameters<typeof api.createProfile>[0]) => Promise<AgentProfile>;
   deleteProfile: (id: string) => Promise<void>;
+  createGroup: (body: Parameters<typeof api.createGroup>[0]) => Promise<AgentGroup>;
+  deleteGroup: (id: string) => Promise<void>;
   addGroupMember: (gid: string, body: { agent_profile_id: string; role_in_group?: string }) => Promise<void>;
   removeGroupMember: (gid: string, aid: string) => Promise<void>;
 }
@@ -37,6 +39,17 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   deleteProfile: async (id) => {
     await api.deleteProfile(id);
     set({ profiles: get().profiles.filter(p => p.id !== id) });
+  },
+
+  createGroup: async (body) => {
+    const g = await api.createGroup(body);
+    set({ groups: [...get().groups, g] });
+    return g;
+  },
+
+  deleteGroup: async (id) => {
+    await api.deleteGroup(id);
+    set({ groups: get().groups.filter(g => g.id !== id) });
   },
 
   addGroupMember: async (gid, body) => {

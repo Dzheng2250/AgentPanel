@@ -244,6 +244,47 @@ async def seed_all() -> dict[str, int]:
             )
             counts["memberships"] += 1
 
+        # 4. minimal-test 组 — 最小可用测试组（user + 一个助手 agent）
+        # 不再是 built-in —— 用户可以自由创建/删除自己的测试组
+        existing_minimal = await gr.get("minimal-test")
+        if existing_minimal is None or existing_minimal.is_builtin:
+            await gr.upsert_group(
+                id="minimal-test",
+                name="最小测试组",
+                description="最小可用组：user + assistant，方便快速验证流程",
+                scenario="testing",
+                icon="🧪",
+                is_builtin=False,
+            )
+            counts["groups"] += 1
+        # assistant profile (幂等)
+        await ar.upsert_profile(
+            id="assistant",
+            display_name="助手",
+            role="custom",
+            capabilities=["general"],
+            git_user_name="Assistant",
+            git_user_email="claude@anthropic.com",
+            system_prompt=(
+                "你是一个简洁、协作意识强的通用助手。"
+                "你会回应用户的 @ 消息，必要时使用 Read/Glob/Grep/Edit/Write 工具协助。"
+                "默认用中文回复，保持简短。"
+            ),
+            is_builtin=False,
+            avatar_emoji="🤝",
+            color="#0ea5e9",
+        )
+        counts["profiles"] += 1
+
+        async def _ensure_member(gid: str, aid: str) -> None:
+            ms = await gr.get_members(gid)
+            if not any(m.agent_profile_id == aid for m, _ in ms):
+                await gr.add_member(group_id=gid, agent_profile_id=aid)
+                counts["memberships"] += 1
+
+        await _ensure_member("minimal-test", "user")
+        await _ensure_member("minimal-test", "assistant")
+
         await session.commit()
         log.info(f"Seeded: {counts}")
 

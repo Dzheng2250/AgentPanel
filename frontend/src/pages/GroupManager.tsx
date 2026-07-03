@@ -6,9 +6,16 @@ import { AgentDetailModal } from '../components/agent/AgentDetailModal';
 
 export function GroupManager() {
   useWebSocket();
-  const { groups, profiles, fetchGroups, fetchProfiles, addGroupMember, removeGroupMember, createProfile, deleteProfile } = useAgentStore();
+  const {
+    groups, profiles,
+    fetchGroups, fetchProfiles,
+    addGroupMember, removeGroupMember,
+    createProfile, deleteProfile,
+    createGroup, deleteGroup,
+  } = useAgentStore();
 
   const [showCreate, setShowCreate] = useState(false);
+  const [showCreateGroup, setShowCreateGroup] = useState(false);
   const [newProfile, setNewProfile] = useState<{
     id: string; display_name: string; role: AgentRole; backend: Backend;
     capabilities: string; system_prompt: string;
@@ -17,6 +24,13 @@ export function GroupManager() {
     id: '', display_name: '', role: 'custom', backend: 'claude-code',
     capabilities: '', system_prompt: '',
     git_user_name: '', git_user_email: 'claude@anthropic.com',
+  });
+  const [newGroup, setNewGroup] = useState<{
+    id: string; name: string; description: string; scenario: string; icon: string;
+    memberIds: string[];
+  }>({
+    id: '', name: '', description: '', scenario: 'custom', icon: '✨',
+    memberIds: ['user'],
   });
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
   const [showAddMember, setShowAddMember] = useState<string | null>(null);
@@ -39,14 +53,105 @@ export function GroupManager() {
     }
   };
 
+  const onCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newGroup.id || !newGroup.name) return;
+    try {
+      await createGroup({
+        id: newGroup.id,
+        name: newGroup.name,
+        description: newGroup.description,
+        scenario: newGroup.scenario,
+        icon: newGroup.icon,
+        members: newGroup.memberIds,
+      });
+      setNewGroup({ id: '', name: '', description: '', scenario: 'custom', icon: '✨', memberIds: ['user'] });
+      setShowCreateGroup(false);
+    } catch (e: any) {
+      alert(`创建失败: ${e.message}`);
+    }
+  };
+
+  const onDeleteGroup = async (g: AgentGroup) => {
+    if (g.is_builtin) {
+      alert(`「${g.name}」是 built-in 组，不能删除。`);
+      return;
+    }
+    if (!confirm(`删除组「${g.name}」?成员关系会被取消，但 agent profile 会保留。`)) return;
+    try {
+      await deleteGroup(g.id);
+    } catch (e: any) {
+      alert(`删除失败: ${e.message}`);
+    }
+  };
+
   return (
     <div className="p-6 max-w-6xl mx-auto">
-      <div className="flex justify-between items-center mb-6">
+      <div className="flex justify-between items-center mb-6 gap-2 flex-wrap">
         <h1 className="text-2xl font-bold text-slate-100">🛠️ Groups & Agents</h1>
-        <button className="btn btn-primary" onClick={() => setShowCreate(!showCreate)}>
-          {showCreate ? '取消' : '+ 自定义 Agent'}
-        </button>
+        <div className="flex gap-2">
+          <button className="btn btn-ghost" onClick={() => setShowCreateGroup(!showCreateGroup)}>
+            {showCreateGroup ? '取消' : '+ 新建组'}
+          </button>
+          <button className="btn btn-primary" onClick={() => setShowCreate(!showCreate)}>
+            {showCreate ? '取消' : '+ 自定义 Agent'}
+          </button>
+        </div>
       </div>
+
+      {showCreateGroup && (
+        <form onSubmit={onCreateGroup} className="card mb-6 space-y-3">
+          <h3 className="text-sm font-bold text-slate-300">新建组</h3>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-xs text-slate-400">ID (唯一，只能含字母数字和-)</label>
+              <input className="input mt-1 text-sm" value={newGroup.id}
+                onChange={e => setNewGroup({ ...newGroup, id: e.target.value })}
+                placeholder="my-team"
+                required />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400">显示名</label>
+              <input className="input mt-1 text-sm" value={newGroup.name}
+                onChange={e => setNewGroup({ ...newGroup, name: e.target.value })}
+                placeholder="我的团队"
+                required />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400">Icon (单字符 emoji)</label>
+              <input className="input mt-1 text-sm" value={newGroup.icon} maxLength={2}
+                onChange={e => setNewGroup({ ...newGroup, icon: e.target.value })} />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400">Scenario 标签</label>
+              <input className="input mt-1 text-sm" value={newGroup.scenario}
+                onChange={e => setNewGroup({ ...newGroup, scenario: e.target.value })}
+                placeholder="custom" />
+            </div>
+            <div className="col-span-2">
+              <label className="text-xs text-slate-400">描述</label>
+              <textarea className="input mt-1 text-sm" rows={2} value={newGroup.description}
+                onChange={e => setNewGroup({ ...newGroup, description: e.target.value })} />
+            </div>
+            <div className="col-span-2">
+              <label className="text-xs text-slate-400">初始成员 (按 Ctrl/Cmd 多选,user 默认勾上)</label>
+              <select multiple className="input mt-1 text-sm h-28"
+                value={newGroup.memberIds}
+                onChange={e => setNewGroup({
+                  ...newGroup,
+                  memberIds: Array.from(e.target.selectedOptions).map(o => o.value),
+                })}>
+                {profiles.map(p => (
+                  <option key={p.id} value={p.id}>
+                    {p.avatar_emoji} {p.display_name} ({p.id})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <button type="submit" className="btn btn-primary">创建组</button>
+        </form>
+      )}
 
       {showCreate && (
         <form onSubmit={onCreateProfile} className="card mb-6 space-y-3">
@@ -107,7 +212,16 @@ export function GroupManager() {
                 {g.icon} {g.name}
                 {g.is_builtin && <span className="ml-2 text-xs text-slate-500">built-in</span>}
               </h2>
-              <span className="text-xs text-slate-500">{g.scenario}</span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-500">{g.scenario}</span>
+                {!g.is_builtin && (
+                  <button
+                    className="text-xs text-red-400 hover:text-red-300"
+                    title="删除组"
+                    onClick={() => onDeleteGroup(g)}
+                  >🗑️ 删除组</button>
+                )}
+              </div>
             </div>
             <p className="text-sm text-slate-400 mb-3">{g.description}</p>
 

@@ -83,6 +83,10 @@ export const api = {
 
   listGroups: () => request<AgentGroup[]>('/agents/groups'),
   getGroup: (id: string) => request<AgentGroup>(`/agents/groups/${id}`),
+  createGroup: (body: { id: string; name: string; description?: string; scenario?: string; icon?: string; members?: string[] }) =>
+    request<AgentGroup>('/agents/groups', { method: 'POST', body: JSON.stringify(body) }),
+  deleteGroup: (id: string) =>
+    request<void>(`/agents/groups/${id}`, { method: 'DELETE' }),
   addGroupMember: (groupId: string, body: { agent_profile_id: string; role_in_group?: string }) =>
     request<{ ok: boolean }>(`/agents/groups/${groupId}/members`, {
       method: 'POST', body: JSON.stringify(body),

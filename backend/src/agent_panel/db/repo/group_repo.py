@@ -83,6 +83,18 @@ class GroupRepo:
             return True
         return False
 
+    async def delete_group(self, group_id: str, *, allow_builtin: bool = False) -> bool:
+        """删除组。默认拒绝 builtin 组（需要 allow_builtin=True）。"""
+        g = await self.session.get(AgentGroup, group_id)
+        if g is None:
+            return False
+        if g.is_builtin and not allow_builtin:
+            return False
+        # memberships 由 FK cascade 自动清
+        await self.session.delete(g)
+        await self.session.flush()
+        return True
+
     async def get_members(
         self, group_id: str,
     ) -> list[tuple[AgentGroupMembership, AgentProfile]]:
