@@ -2,14 +2,32 @@ import { NavLink } from 'react-router-dom';
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/api';
 import type { HealthInfo } from '../../types';
+import { LogsModal } from '../logs/LogsModal';
 
 export function Sidebar() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [showLogs, setShowLogs] = useState(false);
+  const [recentErrors, setRecentErrors] = useState(0);
+
   useEffect(() => {
     const fetch = () => api.health().then(setHealth).catch(() => setHealth(null));
     fetch();
     const t = setInterval(fetch, 5000);
     return () => clearInterval(t);
+  }, []);
+
+  // Poll WARNING/ERROR log counts every 10s
+  useEffect(() => {
+    let alive = true;
+    const fetch = async () => {
+      try {
+        const r = await api.getLogs(100, 'ERROR');
+        if (alive) setRecentErrors(r.count);
+      } catch { /* ignore */ }
+    };
+    fetch();
+    const t = setInterval(fetch, 10000);
+    return () => { alive = false; clearInterval(t); };
   }, []);
 
   return (
@@ -32,6 +50,17 @@ export function Sidebar() {
           }`}>
           🛠️ Groups
         </NavLink>
+        <button
+          onClick={() => setShowLogs(true)}
+          className="w-full flex items-center justify-between px-3 py-2 rounded text-sm text-slate-300 hover:bg-slate-800"
+        >
+          <span>📜 Logs</span>
+          {recentErrors > 0 && (
+            <span className="bg-red-900 text-red-300 text-xs px-1.5 rounded-full">
+              {recentErrors}
+            </span>
+          )}
+        </button>
       </nav>
 
       <div className="px-3 py-3 border-t border-slate-800 text-xs space-y-1">
@@ -50,6 +79,8 @@ export function Sidebar() {
           </>
         )}
       </div>
+
+      {showLogs && <LogsModal onClose={() => setShowLogs(false)} />}
     </aside>
   );
 }

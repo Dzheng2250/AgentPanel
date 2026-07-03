@@ -89,4 +89,15 @@ export const api = {
     }),
   removeGroupMember: (groupId: string, agentId: string) =>
     request<void>(`/agents/groups/${groupId}/members/${agentId}`, { method: 'DELETE' }),
+
+  // Logs
+  getLogs: (maxLines = 200, level?: string) => {
+    const q = new URLSearchParams();
+    q.set('max_lines', String(maxLines));
+    if (level) q.set('level', level);
+    return request<{ count: number; entries: Array<{ ts: string; level: string; msg: string; [k: string]: any }> }>(
+      `/logs?${q.toString()}`
+    );
+  },
+  getLogFiles: () => request<{ files: Array<{ name: string; size_bytes: number; modified_at: string }> }>('/logs/files'),
 };

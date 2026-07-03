@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useAgentStore } from '../stores/useAgentStore';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { AgentGroup, AgentProfile, AgentRole, Backend } from '../types';
+import { AgentDetailModal } from '../components/agent/AgentDetailModal';
 
 export function GroupManager() {
   useWebSocket();
@@ -19,6 +20,7 @@ export function GroupManager() {
   });
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
   const [showAddMember, setShowAddMember] = useState<string | null>(null);
+  const [viewingAgent, setViewingAgent] = useState<AgentProfile | null>(null);
 
   useEffect(() => { fetchGroups(); fetchProfiles(); }, [fetchGroups, fetchProfiles]);
 
@@ -166,7 +168,12 @@ export function GroupManager() {
       <h2 className="text-lg font-bold text-slate-100 mt-8 mb-3">所有 Agent Profiles</h2>
       <div className="grid grid-cols-3 gap-2">
         {profiles.map(p => (
-          <div key={p.id} className="card flex items-center gap-2">
+          <div
+            key={p.id}
+            className="card flex items-center gap-2 cursor-pointer hover:border-slate-600"
+            onClick={() => setViewingAgent(p)}
+            title="点击查看详情"
+          >
             <div className="text-2xl" style={{ color: p.color || '#64748b' }}>
               {p.avatar_emoji}
             </div>
@@ -179,14 +186,22 @@ export function GroupManager() {
             {!p.is_builtin && (
               <button
                 className="text-xs text-red-400 hover:text-red-300"
-                onClick={async () => {
-                  if (confirm(`删除 ${p.display_name}?`)) await deleteProfile(p.id);
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (confirm(`删除 ${p.display_name}?`)) deleteProfile(p.id);
                 }}
               >×</button>
             )}
           </div>
         ))}
       </div>
+
+      {viewingAgent && (
+        <AgentDetailModal
+          profile={viewingAgent}
+          onClose={() => setViewingAgent(null)}
+        />
+      )}
     </div>
   );
 }
