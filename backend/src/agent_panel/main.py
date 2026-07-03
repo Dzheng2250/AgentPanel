@@ -15,6 +15,7 @@ from agent_panel.api import (
     health as health_api,
     logs as logs_api,
     messages as messages_api,
+    sessions as sessions_api,
     tasks as tasks_api,
     work_items as work_items_api,
     ws as ws_api,
@@ -147,6 +148,7 @@ def create_app() -> FastAPI:
     app.include_router(agents_api.router, prefix="/api/agents", tags=["agents"])
     app.include_router(health_api.router, prefix="/api", tags=["health"])
     app.include_router(logs_api.router, prefix="/api", tags=["logs"])
+    app.include_router(sessions_api.router, prefix="/api", tags=["sessions"])
     app.include_router(ws_api.router, tags=["ws"])
 
     @app.get("/")

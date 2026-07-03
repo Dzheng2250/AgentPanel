@@ -68,25 +68,56 @@ class Agent:
         self._repo_getter = getter
 
     async def start(self, *, cwd: str) -> None:
-        """启动 backend session。"""
+        """启动 backend session。
+
+        1. 从 DB 找已存在的 session_id（per profile_id + cwd）
+        2. 有 → 传给 backend 用 resume=
+        3. 没有 → backend 自动 bootstrap（CLI spawn）
+        """
         from pathlib import Path
         cwd_path = Path(cwd)
         if not cwd_path.exists():
             fallback = str(Path.cwd())
             log.warning(
-                f"agent [{self.profile.id}] cwd '{cwd}' 不存在，回退到 {fallback}"
+                f"agent [{self.profile.id}] cwd '{cwd}' not found, fallback to {fallback}"
             )
             cwd = fallback
         opts = BackendOptions(
             system_prompt=self.profile.system_prompt,
             permission_mode="default",
         )
+        # Look up existing session for this (profile, cwd)
+        resume_sid = await self._find_existing_session(cwd)
         self.ctx.session = await self.backend.start_session(
             profile_id=self.profile.id,
             cwd=cwd,
             options=opts,
+            resume_session_id=resume_sid,
         )
-        log.info(f"agent [{self.profile.id}] started, session={self.ctx.session.session_id[:8]}...")
+        log.info(
+            f"agent [{self.profile.id}] started, "
+            f"session={self.ctx.session.session_id[:8]}... "
+            f"({'resumed' if resume_sid else 'bootstrapped'})"
+        )
+
+    async def _find_existing_session(self, cwd: str) -> str | None:
+        """查 DB 看 (profile_id, cwd) 是否有已 bootstrap 的 session。"""
+        from agent_panel.db.models import AgentSession
+        from agent_panel.db.session import SessionLocal
+        from sqlalchemy import select
+
+        async with SessionLocal() as s:
+            stmt = (
+                select(AgentSession)
+                .where(
+                    AgentSession.agent_profile_id == self.profile.id,
+                    AgentSession.cwd == cwd,
+                )
+                .order_by(AgentSession.created_at.desc())
+                .limit(1)
+            )
+            row = (await s.execute(stmt)).scalar_one_or_none()
+            return row.session_id if row else None
 
     async def shutdown(self) -> None:
         """关闭 backend session。"""

@@ -66,3 +66,4 @@ frontend/.vite/
 # Claude Code local
 .claude/
 backend/src/data/
+todo
