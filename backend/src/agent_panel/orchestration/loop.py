@@ -46,11 +46,42 @@ class OrchestrationLoop:
         self.quorum_required = quorum_required
 
     async def start_new_task(self, task_id: str) -> None:
-        """新任务：coordinator 启动 aligning 阶段。"""
+        """新任务：为该 task 的所有 role 启动 CLI session（cwd=task.workspace_path）。
+
+        关键设计：
+        - 每个 (role, workspace) 在 Claude UI 里有独立 session（jsonl 在
+          ~/.claude/projects/<workspace-hash>/<sid>.jsonl）
+        - task 创建时主动 bootstrap 该 group 的所有 role，让 jsonl 出现在
+          task.workspace_path 下 → 用户在 task.workspace_path 目录里
+          `claude` /resume 能看见
+        - 走 agent.start(cwd=task.workspace_path)：会查 (profile, cwd) 有无
+          session，有就 resume，没有就 CLI bootstrap 一个新的
+        """
         async with SessionLocal() as s:
             task = await TaskRepo(s).get(task_id)
             if task is None:
                 return
+            gr = GroupRepo(s)
+            members = await gr.get_members(task.group_id)
+            agent_profiles = [p for _, p in members if p.role != "user"]
+
+        # 1. 给所有非 user role 启动 session（cwd=task.workspace_path）
+        started = []
+        for profile in agent_profiles:
+            try:
+                agent = await self.agents.get_or_create_agent(profile.id)
+                # 如果 agent 已有 session 且 cwd 不是当前 task 的，跳过 — 让 _wake_agent 处理
+                if agent.ctx.session and agent.ctx.session.cwd == task.workspace_path:
+                    started.append(profile.id)
+                    continue
+                await agent.start(cwd=task.workspace_path)
+                started.append(profile.id)
+                log.info(
+                    f"start_new_task: {profile.id} session="
+                    f"{agent.ctx.session.session_id[:8]}... @ {task.workspace_path}"
+                )
+            except Exception as e:
+                log.warning(f"start_new_task: failed to start {profile.id}: {e}")
 
         coord = self.agents.get("coordinator")
         if coord is None:
