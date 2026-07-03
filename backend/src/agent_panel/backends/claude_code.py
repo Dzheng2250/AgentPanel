@@ -12,13 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import shutil
 import subprocess
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
-from pathlib import Path
 
 from sqlalchemy import select
 
@@ -41,10 +39,6 @@ def _find_claude_cli() -> str:
         )
     return cli
 
-
-def _project_dir(cwd: str) -> Path:
-    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "-", cwd)
-    return Path.home() / ".claude" / "projects" / sanitized
 
 
 def _now_iso() -> str:
@@ -217,13 +211,16 @@ class ClaudeCodeBackend:
         )
 
     async def list_sessions(self, cwd):
-        pd = _project_dir(cwd)
-        if not pd.exists():
-            return []
+        """List sessions by querying our own DB. Do not read Claude's private data."""
+        from agent_panel.db.models import AgentSession
+        from agent_panel.db.session import SessionLocal
+        async with SessionLocal() as s:
+            rows = (await s.execute(
+                select(AgentSession).where(AgentSession.cwd == cwd)
+            )).scalars().all()
         return [
-            SessionInfo(session_id=f.stem, cwd=cwd, file_size=f.stat().st_size)
-            for f in pd.glob("*.jsonl")
+            SessionInfo(session_id=r.session_id, cwd=r.cwd, file_size=None)
+            for r in rows
         ]
-
     async def shutdown(self, session):
         pass
