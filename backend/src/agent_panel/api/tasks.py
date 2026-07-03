@@ -83,9 +83,10 @@ async def create_task(body: TaskCreate, session: AsyncSession = Depends(get_sess
     )
     await session.commit()
 
-    # 触发 coordinator 启动 aligning
+    # 触发 coordinator 启动 aligning（fire-and-forget，不阻塞 API 返回）
     if _loop:
-        await _loop.start_new_task(task.id)
+        import asyncio
+        asyncio.create_task(_loop.start_new_task(task.id))
 
     return TaskOut.from_orm(task)
 
