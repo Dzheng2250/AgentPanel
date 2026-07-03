@@ -33,18 +33,13 @@ log = logging.getLogger(__name__)
 
 
 def _find_claude_cli() -> str:
-    found = shutil.which("claude")
-    if found:
-        return found
-    candidates = [
-        Path.home() / "AppData/Local/Microsoft/WinGet/Packages/Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe/claude.exe",
-        Path.home() / ".claude/bin/claude",
-        Path("/usr/local/bin/claude"),
-    ]
-    for c in candidates:
-        if c.exists():
-            return str(c)
-    raise RuntimeError("claude CLI not found")
+    cli = shutil.which("claude")
+    if not cli:
+        raise RuntimeError(
+            "claude CLI not found in PATH. Run `claude` in terminal to verify, "
+            "or install via `npm install -g @anthropic-ai/claude-code`."
+        )
+    return cli
 
 
 def _project_dir(cwd: str) -> Path:
