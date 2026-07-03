@@ -13,6 +13,7 @@ from agent_panel.agents import AgentManager
 from agent_panel.api import (
     agents as agents_api,
     health as health_api,
+    logs as logs_api,
     messages as messages_api,
     tasks as tasks_api,
     work_items as work_items_api,
@@ -20,6 +21,7 @@ from agent_panel.api import (
 )
 from agent_panel.backends import register_builtin_backends
 from agent_panel.config import settings
+from agent_panel.core.logging import setup_logging
 from agent_panel.core.ws_hub import ws_hub
 from agent_panel.core.writer_lock import WriterLock
 from agent_panel.db.repo import WorkItemRepo
@@ -30,10 +32,7 @@ from agent_panel.prompts.loader import PromptLoader
 from agent_panel.prompts.seed import seed_all
 
 
-logging.basicConfig(
-    level=getattr(logging, settings.log_level.upper()),
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+setup_logging()
 log = logging.getLogger(__name__)
 
 
@@ -115,6 +114,7 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_bootstrap_coord())
 
     log.info(f"agent-panel ready on http://{settings.host}:{settings.port}")
+    log.info(f"logs: {settings.log_dir}/panel-*.log (LOG_LEVEL={settings.log_level})")
     try:
         yield
     finally:
@@ -146,6 +146,7 @@ def create_app() -> FastAPI:
     app.include_router(messages_api.router, prefix="/api/messages", tags=["messages"])
     app.include_router(agents_api.router, prefix="/api/agents", tags=["agents"])
     app.include_router(health_api.router, prefix="/api", tags=["health"])
+    app.include_router(logs_api.router, prefix="/api", tags=["logs"])
     app.include_router(ws_api.router, tags=["ws"])
 
     @app.get("/")
