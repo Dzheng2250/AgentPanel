@@ -11,6 +11,7 @@ Verified working. See docs/PITFALLS.md A2.
 from __future__ import annotations
 
 import asyncio
+import os
 import logging
 import shutil
 import subprocess
@@ -72,7 +73,7 @@ class ClaudeCodeBackend:
     async def _bootstrap_session(self, profile_id, cwd, options):
         cli = _find_claude_cli()
         new_sid = str(uuid.uuid4())
-        if not Path(cwd).exists():
+        if not os.path.isdir(cwd):
             log.warning(f"[bootstrap] cwd {cwd} not found, skip {profile_id}")
             return None
         try:
