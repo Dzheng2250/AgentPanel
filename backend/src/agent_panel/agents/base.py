@@ -66,6 +66,14 @@ class Agent:
 
     async def start(self, *, cwd: str) -> None:
         """启动 backend session。"""
+        from pathlib import Path
+        cwd_path = Path(cwd)
+        if not cwd_path.exists():
+            fallback = str(Path.cwd())
+            log.warning(
+                f"agent [{self.profile.id}] cwd '{cwd}' 不存在，回退到 {fallback}"
+            )
+            cwd = fallback
         opts = BackendOptions(
             system_prompt=self.profile.system_prompt,
             permission_mode="default",

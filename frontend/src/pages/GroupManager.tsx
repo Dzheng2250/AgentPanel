@@ -121,10 +121,15 @@ export function GroupManager() {
                       <div className="text-sm text-slate-200">{p?.display_name || m.agent_profile_id}</div>
                       <div className="text-xs text-slate-500">{m.role_in_group}</div>
                     </div>
-                    {!g.is_builtin && (
+                    {m.agent_profile_id !== 'user' && m.agent_profile_id !== 'coordinator' && (
                       <button
                         className="text-xs text-red-400 hover:text-red-300"
-                        onClick={() => removeGroupMember(g.id, m.agent_profile_id)}
+                        title="从组里移除"
+                        onClick={() => {
+                          if (confirm(`从 ${g.name} 移除 ${p?.display_name || m.agent_profile_id}?`)) {
+                            removeGroupMember(g.id, m.agent_profile_id);
+                          }
+                        }}
                       >×</button>
                     )}
                   </div>

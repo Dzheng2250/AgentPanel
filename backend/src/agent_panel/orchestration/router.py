@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any, Callable, Awaitable
 
 from agent_panel.db.models import Message
@@ -81,15 +82,15 @@ class MessageRouter:
             if mentions:
                 for agent_id in mentions:
                     if self.agents:
-                        agent = self.agents.get(agent_id)
-                        if agent:
-                            asyncio.create_task(self._wake_agent(agent, msg))
+                        # 用 get_or_create 而不是 get —— architect/writer/reviewer
+                        # 没有在启动时预加载，第一次被 @ 时按需创建
+                        agent = await self.agents.get_or_create_agent(agent_id)
+                        asyncio.create_task(self._wake_agent(agent, msg))
 
             # 4. coordinator 默认订阅
             if self.agents and "coordinator" not in (mentions or []):
-                coord = self.agents.get("coordinator")
-                if coord:
-                    asyncio.create_task(self._wake_agent(coord, msg, gentle=True))
+                coord = await self.agents.get_or_create_agent("coordinator")
+                asyncio.create_task(self._wake_agent(coord, msg, gentle=True))
 
             # 5. 用户插话 → 标记 pending change
             if author_id == "user" and type == "instruction" and work_item_id:
@@ -110,14 +111,42 @@ class MessageRouter:
     async def _wake_agent(self, agent, msg: Message, gentle: bool = False) -> None:
         """唤醒 agent 处理新消息。"""
         try:
-            # 把消息原文塞进 agent 的 wake prompt
+            # 1. 如果 agent 还没启动（首次被 @），先启动 backend session
+            if agent.ctx.session is None:
+                # 从 task 取 workspace
+                from agent_panel.db.repo import TaskRepo
+                from agent_panel.db.session import SessionLocal
+                cwd = str(Path.cwd())
+                if msg.task_id:
+                    async with SessionLocal() as s:
+                        t = await TaskRepo(s).get(msg.task_id)
+                        if t:
+                            cwd = t.workspace_path
+                log.info(f"starting agent [{agent.profile.id}] at cwd={cwd}")
+                await agent.start(cwd=cwd)
+
+            # 2. 把消息原文塞进 agent 的 wake prompt
             from agent_panel.prompts.loader import SnapshotContext
+
+            # 查 task 拿真实 workspace / title
+            from agent_panel.db.repo import TaskRepo
+            from agent_panel.db.session import SessionLocal
+            task_title = "(see task)"
+            task_desc = "(see task)"
+            workspace = str(Path.cwd())
+            if msg.task_id:
+                async with SessionLocal() as s:
+                    t = await TaskRepo(s).get(msg.task_id)
+                    if t:
+                        task_title = t.title
+                        task_desc = t.description
+                        workspace = t.workspace_path
 
             snap = SnapshotContext(
                 task_id=msg.task_id or "",
-                task_title="(see task)",
-                task_description="(see task)",
-                workspace_path="(any)",
+                task_title=task_title,
+                task_description=task_desc,
+                workspace_path=workspace,
                 work_item_id=msg.work_item_id or "",
                 work_item_title="(see WI)",
                 work_item_description="(see WI)",
