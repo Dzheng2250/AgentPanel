@@ -17,9 +17,16 @@ from typing import Any, Protocol, runtime_checkable
 
 @dataclass
 class BackendOptions:
-    """每次 query/stream 的参数。"""
+    """每次 query/stream 的参数。
 
-    system_prompt: str = ""
+    system_prompt:
+      - str  -> 替换整个默认提示（不推荐，会丢 Claude Code 工具能力）
+      - dict {"type":"preset","preset":"claude_code","append": "..."}
+             -> 保留默认 + 追加（推荐，agent 系统标准用法）
+      - ""   -> 不传 system_prompt 给 SDK
+    """
+
+    system_prompt: str | dict = ""
     tools: list[str] = field(default_factory=list)
     permission_mode: str = "default"
     max_turns: int | None = None

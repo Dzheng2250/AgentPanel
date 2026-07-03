@@ -46,15 +46,15 @@ class ReviewerAgent(Agent):
 
         # 关键：reviewer 用 resume= 加载 writer session（看历史）
         # 通过 backend.resume 而不是 start_session
+        # system_prompt="" 让 backend 沿用 session 自身锁定的（启动时已注入）
         opts = BackendOptions(
-            system_prompt=self.profile.system_prompt,
+            system_prompt="",
             permission_mode="default",
             max_turns=2,
             # resume 通过 extra 传
         )
 
-        prompt = await self.loader.build(
-            profile_id=self.profile.id,
+        prompt = await self.loader.build_context_only(
             stage="reviewing",
             snapshot=snap,
             trigger="new_commit",

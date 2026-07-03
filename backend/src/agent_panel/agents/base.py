@@ -39,6 +39,9 @@ class AgentContext:
     current_work_item_id: str | None = None
     pending_messages: list[dict[str, Any]] = field(default_factory=list)
     last_active_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+    # 启动 session 时注入一次的 system_prompt（preset+append dict 或 str）
+    # wake_with() 不会重发这个；只发任务上下文
+    system_prompt: str | dict = ""
 
 
 class Agent:
@@ -68,11 +71,11 @@ class Agent:
         self._repo_getter = getter
 
     async def start(self, *, cwd: str) -> None:
-        """启动 backend session。
+        """启动 backend session，并在 session 启动时注入 role 的 system_prompt。
 
-        1. 从 DB 找已存在的 session_id（per profile_id + cwd）
-        2. 有 → 传给 backend 用 resume=
-        3. 没有 → backend 自动 bootstrap（CLI spawn）
+        role 的 system_prompt 只在 session 创建时注入一次（用 preset+append
+        保留 Claude Code 工具能力）。后续 wake_with() 只传任务上下文，不再
+        重复拼 system_prompt 拼到 user message 里。
         """
         from pathlib import Path
         cwd_path = Path(cwd)
@@ -82,8 +85,19 @@ class Agent:
                 f"agent [{self.profile.id}] cwd '{cwd}' not found, fallback to {fallback}"
             )
             cwd = fallback
+
+        # role system_prompt 包装成 preset+append（保留 Claude Code 工具能力）
+        role_sp = (self.profile.system_prompt or "").strip()
+        system_prompt = (
+            {"type": "preset", "preset": "claude_code", "append": role_sp}
+            if role_sp
+            else ""
+        )
+        # 缓存到 ctx，wake_with 不再重发
+        self.ctx.system_prompt = system_prompt
+
         opts = BackendOptions(
-            system_prompt=self.profile.system_prompt,
+            system_prompt=system_prompt,
             permission_mode="default",
         )
         # Look up existing session for this (profile, cwd)
@@ -137,7 +151,12 @@ class Agent:
         stage: str = "executing",
         trigger: str = "mentioned",
     ) -> None:
-        """注入新 prompt 到 session。"""
+        """注入新 prompt 到 session。
+
+        只发任务上下文（stage + snapshot + trigger + wake message），
+        **不**重发 system_prompt —— 那个已在 session 启动时通过
+        preset+append 注入到 SDK，重复发会污染消息历史。
+        """
         if self.ctx.session is None:
             log.warning(f"agent [{self.profile.id}] wake_with: no session")
             return
@@ -151,8 +170,7 @@ class Agent:
         self.ctx.work_item_id = snapshot.work_item_id or None
         self.ctx.current_text = ""
 
-        full_prompt = await self.loader.build(
-            profile_id=self.profile.id,
+        full_prompt = await self.loader.build_context_only(
             stage=stage,
             snapshot=snapshot,
             trigger=trigger,
@@ -160,8 +178,11 @@ class Agent:
         # 把 wake message 追加
         full_prompt += "\n\n---\n\n## 唤醒触发\n\n" + prompt_addition + "\n"
 
+        # resume 链路上 system_prompt 沿用 session 启动时的，这里传 "" 让
+        # backend 知道"不重设"（claude_code.py 的 _build_sdk_system_prompt
+        # 会把 "" 转为 None，让 SDK 用 session 自身锁定的 system_prompt）
         opts = BackendOptions(
-            system_prompt=self.profile.system_prompt,
+            system_prompt="",
             permission_mode="default",
         )
 

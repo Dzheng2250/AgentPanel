@@ -120,9 +120,34 @@ class PromptLoader:
         snapshot: SnapshotContext,
         trigger: str,
     ) -> str:
-        """组装四层 prompt。"""
+        """组装四层 prompt（含 role baseline）。
+
+        ⚠️  这个方法会在 user message 里拼 role system_prompt。
+        后端 wake_with() 应该用 build_context_only()，因为 role 的
+        system_prompt 已在 session 启动时通过 preset+append 注入到
+        SDK system_prompt 里，重复发会污染消息历史。
+        """
         parts = [
             await self.load_role_prompt(profile_id),
+            self._render(self.load_file(f"stages/{stage}.md"), snapshot.to_dict()),
+            self._render_snapshot(snapshot),
+            self._render(self.load_file(f"triggers/{trigger}.md"), snapshot.to_dict()),
+        ]
+        return "\n\n---\n\n".join(p for p in parts if p.strip())
+
+    async def build_context_only(
+        self,
+        *,
+        stage: str,
+        snapshot: SnapshotContext,
+        trigger: str,
+    ) -> str:
+        """组装不含 role baseline 的 prompt（仅 stage + snapshot + trigger）。
+
+        用于 wake_with() —— role 的 system_prompt 已在 session 启动时
+        注入到 SDK system_prompt 里，这里只发当轮任务上下文。
+        """
+        parts = [
             self._render(self.load_file(f"stages/{stage}.md"), snapshot.to_dict()),
             self._render_snapshot(snapshot),
             self._render(self.load_file(f"triggers/{trigger}.md"), snapshot.to_dict()),

@@ -3,11 +3,17 @@ Example 03: CLI bootstrap -> SDK resume (同一个 session)
 
 验证的核心链路：
   STEP 1: 终端 spawn `claude --session-id <X> --print "你好"`
-          -> Claude CLI 创建一个 long-lived session (jsonl + 索引)
+          -> Claude CLI 创建一个 long-lived session (jsonl 落盘)
   STEP 2: SDK 用 `ClaudeAgentOptions(resume=<X>)` 继续对话
           -> 同一个 session，CLI 自动累计
   STEP 3: 验证 SDK 返回的 session_id 跟 CLI 用的 sid 一致
           -> 是同一个 session
+
+⚠️  Claude Code v2.1.90+ 限制：
+    /resume 列表和 `claude --resume` 只显示 interactive 会话。
+    `claude -p` / `claude --print` / Agent SDK 创建的"programmatic 会话"
+    不会进入 /resume 列表，但会话内容仍保存，可通过 sid 用
+    `claude --resume <sid>` 或 SDK `ClaudeAgentOptions(resume=<sid>)` 续上。
 
 设计原则：
   - 不读用户本地的 ~/.claude/projects/.../*.jsonl 文件（不窥探 Claude 内部状态）
@@ -18,6 +24,7 @@ Example 03: CLI bootstrap -> SDK resume (同一个 session)
   sid=863f7c14-37c7-4ece-b8f7-fca01a183308 (from cli bootstrap)
   sdk_sid=863f7c14-37c7-4ece-b8f7-fca01a183308 (from sdk result)
   ✅ 一致 -> CLI 和 SDK 共用同一个 session
+  ✅ jsonl 落盘，可后续 SDK resume
 
 用法：
   1. 设环境变量 (让 SDK 也用同样 endpoint)：
@@ -39,6 +46,7 @@ import asyncio
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -46,7 +54,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 
-WORKSPACE = r"D:\Desktop_logo\github\workspace\calculator"
+WORKSPACE = r"D:\Desktop_logo\github\workspace\test"
 MODEL = "MiniMax-M3"
 
 
@@ -86,12 +94,13 @@ async def main():
     # ============================================================
     header(f"STEP 1: CLI 创建 session {sid[:8]}...")
     proc = subprocess.run(
-        [cli, "--session-id", sid,
+        ["claude",
+         "--session-id", sid,
          "--bare",
          "--model", MODEL,
-         "--system-prompt", "你是一个测试 agent。简短回复。",
          "--add-dir", WORKSPACE,
-         "--print", "你好"],
+         "--print",
+         f"你好ava-{sid}"],
         cwd=WORKSPACE, capture_output=True, timeout=60,
     )
     out = proc.stdout.decode("utf-8", errors="replace") if proc.stdout else ""
@@ -113,7 +122,7 @@ async def main():
     opts = ClaudeAgentOptions(cwd=WORKSPACE, resume=sid, model=MODEL, max_turns=1)
     client = ClaudeSDKClient(options=opts)
     await client.connect()
-    await client.query("你叫什么？一句话")
+    await client.query("你叫什么？一句话 aaaa")
 
     reply, sdk_sid = "", ""
     async for msg in client.receive_response():
@@ -137,7 +146,8 @@ async def main():
 
     if sdk_sid == sid:
         print("\n  ✅ CLI 和 SDK 共用同一个 session")
-        print("  ✅ Claude UI 应该能在该 workspace 下看到这个 session")
+        print(f"  → jsonl 落盘: ~/.claude/projects/.../{sid[:8]}*.jsonl")
+        print(f"  → 后续 SDK resume 直接用这个 sid")
         sys.exit(0)
     else:
         print("\n  ❌ session_id 不匹配")
