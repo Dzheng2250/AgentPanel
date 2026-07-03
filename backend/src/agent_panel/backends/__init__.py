@@ -9,6 +9,7 @@ from .base import (
     BackendResponse,
     SessionHandle,
     SessionInfo,
+    available_backends,
     get_backend,
     register_backend,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "BackendResponse",
     "SessionHandle",
     "SessionInfo",
+    "available_backends",
     "get_backend",
     "register_backend",
     "ClaudeCodeBackend",
