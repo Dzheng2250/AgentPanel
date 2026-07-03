@@ -1,7 +1,7 @@
 import { NavLink } from 'react-router-dom';
 import { useEffect, useState } from 'react';
-import { api } from '../lib/api';
-import type { HealthInfo } from '../types';
+import { api } from '../../lib/api';
+import type { HealthInfo } from '../../types';
 
 export function Sidebar() {
   const [health, setHealth] = useState<HealthInfo | null>(null);

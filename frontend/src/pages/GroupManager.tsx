@@ -1,14 +1,18 @@
 import { useEffect, useState } from 'react';
 import { useAgentStore } from '../stores/useAgentStore';
 import { useWebSocket } from '../hooks/useWebSocket';
-import type { AgentGroup, AgentProfile } from '../types';
+import type { AgentGroup, AgentProfile, AgentRole, Backend } from '../types';
 
 export function GroupManager() {
   useWebSocket();
   const { groups, profiles, fetchGroups, fetchProfiles, addGroupMember, removeGroupMember, createProfile, deleteProfile } = useAgentStore();
 
   const [showCreate, setShowCreate] = useState(false);
-  const [newProfile, setNewProfile] = useState({
+  const [newProfile, setNewProfile] = useState<{
+    id: string; display_name: string; role: AgentRole; backend: Backend;
+    capabilities: string; system_prompt: string;
+    git_user_name: string; git_user_email: string;
+  }>({
     id: '', display_name: '', role: 'custom', backend: 'claude-code',
     capabilities: '', system_prompt: '',
     git_user_name: '', git_user_email: 'claude@anthropic.com',
@@ -59,7 +63,7 @@ export function GroupManager() {
             <div>
               <label className="text-xs text-slate-400">Backend</label>
               <select className="input mt-1 text-sm" value={newProfile.backend}
-                onChange={e => setNewProfile({ ...newProfile, backend: e.target.value })}>
+                onChange={e => setNewProfile({ ...newProfile, backend: e.target.value as Backend })}>
                 <option value="claude-code">claude-code</option>
                 <option value="codex">codex</option>
                 <option value="opencode">opencode</option>

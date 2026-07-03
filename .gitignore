@@ -65,5 +65,4 @@ frontend/.vite/
 
 # Claude Code local
 .claude/
-!claude_sdk_docs/backend/data/
 backend/src/data/
