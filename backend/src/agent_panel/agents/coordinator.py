@@ -27,7 +27,6 @@ class CoordinatorAgent(Agent):
             task_title=task_title,
             task_description=task_description,
             workspace_path="(any)",
-            stage="aligning",
             trigger_reason="new_task",
         )
         opening_prompt = (

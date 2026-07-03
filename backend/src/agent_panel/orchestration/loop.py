@@ -15,13 +15,13 @@ from agent_panel.core.writer_lock import WriterLock
 from agent_panel.db.models import WorkItem
 from agent_panel.db.repo import (
     AgentRepo,
-    DecisionRepo,
     EventRepo,
     GroupRepo,
     MessageRepo,
     TaskRepo,
     WorkItemRepo,
 )
+from agent_panel.db.repo.event_repo import DecisionRepo
 from agent_panel.db.session import SessionLocal
 from agent_panel.orchestration.quorum import evaluate_quorum
 from agent_panel.orchestration.router import MessageRouter
@@ -63,7 +63,6 @@ class OrchestrationLoop:
             task_title=task.title,
             task_description=task.description,
             workspace_path=task.workspace_path,
-            stage="aligning",
         )
         prompt = (
             f"新任务已创建：\n\n"
