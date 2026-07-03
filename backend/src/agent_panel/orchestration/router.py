@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Awaitable
 
 from agent_panel.db.models import Message
-from agent_panel.db.repo import EventRepo, MessageRepo
+from agent_panel.db.repo import EventRepo, GroupRepo, MessageRepo, TaskRepo
 from agent_panel.db.session import SessionLocal
 
 log = logging.getLogger(__name__)
@@ -22,11 +22,51 @@ EventSink = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 class MessageRouter:
-    """所有消息的统一入口：DB → WS → @mention 唤醒。"""
+    """所有消息的统一入口：DB → WS → @mention 唤醒。
+
+    Routing 规则（group-scoped）：
+    - 如果消息属于某个 task，**只有该 task 的 group 成员**才会被唤醒
+    - @mention 列表里的非成员会被忽略（log warning）
+    - 「auto-wake」（无 @mention 时的默认订阅者）：
+        1. 若 coordinator 在该 group 内 → coordinator
+        2. 否则若 group 只有 1 个非 user 成员 → 它（如 minimal-test: assistant）
+        3. 否则不自动 wake（要求显式 @mention）
+    - 没有 task_id 的消息（system 类）按老逻辑：唤醒所有 @mention + coordinator
+    """
 
     def __init__(self, *, agent_manager=None, event_sink: EventSink | None = None):
         self.agents = agent_manager
         self.event_sink = event_sink
+
+    async def _resolve_group_members(self, task_id: str) -> list[str] | None:
+        """返回 task 的 group 成员 agent_profile_id 列表（保持顺序）。
+
+        - 返回 None 表示找不到 task（走 fallback 逻辑）
+        - 返回 [] 表示 group 没有任何成员
+        """
+        async with SessionLocal() as s:
+            t = await TaskRepo(s).get(task_id)
+            if t is None:
+                return None
+            members = await GroupRepo(s).get_members(t.group_id)
+            return [p.id for _, p in members]
+
+    def _pick_auto_wake(
+        self, group_members: list[str], already_in: set[str],
+    ) -> str | None:
+        """从 group_members 中挑一个 auto-wake 的 agent（silent subscriber）。
+
+        规则：
+        1. 若 coordinator 在 group 内 → coordinator
+        2. 否则若 group 恰好只有 1 个非 user 成员 → 它
+        3. 否则 None
+        """
+        if "coordinator" in group_members and "coordinator" not in already_in:
+            return "coordinator"
+        non_user = [m for m in group_members if m != "user"]
+        if len(non_user) == 1 and non_user[0] not in already_in:
+            return non_user[0]
+        return None
 
     async def dispatch(
         self,
@@ -78,31 +118,69 @@ class MessageRouter:
                 }
                 asyncio.create_task(self._safe_emit(payload))
 
-            # 3. @mention 唤醒
-            if mentions:
-                for agent_id in mentions:
-                    if self.agents:
-                        # 用 get_or_create 而不是 get —— architect/writer/reviewer
-                        # 没有在启动时预加载，第一次被 @ 时按需创建
+            # 3. 解析该 task 的 group members（若 task 已知）
+            group_members = await self._resolve_group_members(task_id) if task_id else None
+
+            # 4. 计算要唤醒的 agent 集合（去重、保序）
+            wake_set: list[str] = []
+            seen: set[str] = set()
+
+            def _add(aid: str) -> None:
+                if aid not in seen:
+                    wake_set.append(aid)
+                    seen.add(aid)
+
+            if group_members is not None:
+                # 有 task：group-scoped 唤醒
+                member_set = set(group_members)
+                # 4a. @mention：仅 group 内的才会被唤醒
+                if mentions:
+                    for agent_id in mentions:
+                        if agent_id in member_set:
+                            _add(agent_id)
+                        else:
+                            log.info(
+                                f"skip mention {agent_id} - not in task[{task_id}] "
+                                f"group members {sorted(member_set)}"
+                            )
+                # 4b. auto-wake（仅在没有 @mention 时尝试，但仍避免重复唤醒）
+                auto = self._pick_auto_wake(group_members, seen)
+                if auto:
+                    _add(auto)
+            else:
+                # 无 task：fallback 到老行为（唤醒所有 @mention + coordinator）
+                if mentions:
+                    for agent_id in mentions:
+                        _add(agent_id)
+                _add("coordinator")
+
+            # 5. 真正唤醒
+            if self.agents:
+                for agent_id in wake_set:
+                    try:
                         agent = await self.agents.get_or_create_agent(agent_id)
-                        asyncio.create_task(self._wake_agent(agent, msg))
+                    except Exception as e:
+                        log.warning(f"get_or_create_agent({agent_id}) failed: {e}")
+                        continue
+                    # gentle=True 标记这是「订阅」而非「被点名」
+                    gentle = agent_id not in (mentions or [])
+                    asyncio.create_task(self._wake_agent(agent, msg, gentle=gentle))
 
-            # 4. coordinator 默认订阅
-            if self.agents and "coordinator" not in (mentions or []):
-                coord = await self.agents.get_or_create_agent("coordinator")
-                asyncio.create_task(self._wake_agent(coord, msg, gentle=True))
-
-            # 5. 用户插话 → 标记 pending change
+            # 6. 用户插话 → 标记 pending change
             if author_id == "user" and type == "instruction" and work_item_id:
                 msg.pending_user_change = True
 
-            # 6. audit
+            # 7. audit
             await ev_repo.append(
                 "message.created",
                 actor_id=author_id,
                 task_id=task_id,
                 work_item_id=work_item_id,
-                payload={"type": type, "content_preview": content[:100]},
+                payload={
+                    "type": type,
+                    "content_preview": content[:100],
+                    "wake_set": wake_set,
+                },
             )
 
             await s.commit()
@@ -191,7 +269,6 @@ class MessageRouter:
             "parent_id": msg.parent_id,
             "thread_root_id": msg.thread_root_id,
             "interrupt": msg.interrupt,
-            "pending_user_change": msg.pending_user_change,
             "commit_sha": msg.commit_sha,
             "decision_verdict": msg.decision_verdict,
             "decision_severity": msg.decision_severity,

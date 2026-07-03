@@ -5,7 +5,7 @@ import { useAgentStore } from '../stores/useAgentStore';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { wsClient } from '../lib/ws';
 import { api } from '../lib/api';
-import type { WorkItem, Message } from '../types';
+import type { WorkItem, Message, AgentGroup } from '../types';
 
 const ROLE_COLORS: Record<string, string> = {
   'user': '#94a3b8',
@@ -38,7 +38,7 @@ export function TaskDetail() {
   useWebSocket();
   const { taskId } = useParams<{ taskId: string }>();
   const { current, fetchOne, abort, remove } = useTaskStore();
-  const { profiles, fetchProfiles } = useAgentStore();
+  const { profiles, groups, fetchProfiles, fetchGroups } = useAgentStore();
   const navigate = useNavigate();
   const [content, setContent] = useState('');
   const [mentions, setMentions] = useState<string[]>([]);
@@ -48,7 +48,8 @@ export function TaskDetail() {
   useEffect(() => {
     if (taskId) fetchOne(taskId);
     fetchProfiles();
-  }, [taskId, fetchOne, fetchProfiles]);
+    fetchGroups();
+  }, [taskId, fetchOne, fetchProfiles, fetchGroups]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -97,6 +98,15 @@ export function TaskDetail() {
   const avatarFor = (id: string) =>
     profileById(id)?.avatar_emoji || (id === 'user' ? '🧑' : '🤖');
 
+  // 当前任务所属组 + 组内成员
+  const currentGroup: AgentGroup | undefined = current
+    ? groups.find(g => g.id === current.task.group_id)
+    : undefined;
+  const groupMemberIds = new Set(currentGroup?.members.map(m => m.agent_profile_id) || []);
+  const mentionableProfiles = current
+    ? profiles.filter(p => p.id !== 'user' && groupMemberIds.has(p.id))
+    : profiles.filter(p => p.id !== 'user');
+
   return (
     <div className="flex h-full">
       {/* Left: timeline + composer */}
@@ -104,7 +114,18 @@ export function TaskDetail() {
         <div className="px-6 py-4 border-b border-slate-800">
           <div className="flex items-start justify-between gap-3">
             <div className="flex-1 min-w-0">
-              <h1 className="text-xl font-bold text-slate-100">{current.task.title}</h1>
+              <div className="flex items-center gap-2">
+                <h1 className="text-xl font-bold text-slate-100">{current.task.title}</h1>
+                {currentGroup && (
+                  <span
+                    className="badge text-xs"
+                    style={{ backgroundColor: '#1e293b', color: '#cbd5e1' }}
+                    title={`当前任务的协作组：${currentGroup.name}`}
+                  >
+                    {currentGroup.icon} {currentGroup.name}
+                  </span>
+                )}
+              </div>
               <p className="text-slate-500 text-sm mt-1">{current.task.description}</p>
             </div>
             <div className="flex gap-2 flex-shrink-0">
@@ -148,7 +169,7 @@ export function TaskDetail() {
         <div className="border-t border-slate-800 p-4">
           {showMentions && (
             <div className="mb-2 flex flex-wrap gap-1">
-              {profiles.filter(p => p.id !== 'user' && p.id !== mentions.find(m => m === p.id)).map(p => (
+              {mentionableProfiles.filter(p => p.id !== mentions.find(m => m === p.id)).map(p => (
                 <button
                   key={p.id}
                   className="badge text-xs"
@@ -161,6 +182,11 @@ export function TaskDetail() {
                   {p.avatar_emoji} {p.display_name}
                 </button>
               ))}
+              {currentGroup && (
+                <span className="ml-2 text-xs text-slate-500 self-center">
+                  （仅 {currentGroup.icon} {currentGroup.name} 的成员）
+                </span>
+              )}
             </div>
           )}
           <div className="flex gap-2">
