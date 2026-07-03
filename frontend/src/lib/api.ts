@@ -1,0 +1,92 @@
+// REST API client
+
+import type {
+  Task, WorkItem, Message, AgentProfile, AgentGroup, HealthInfo,
+} from '../types';
+
+const BASE = '/api';
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    headers: { 'Content-Type': 'application/json' },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`${res.status} ${res.statusText}: ${text}`);
+  }
+  if (res.status === 204) return undefined as T;
+  return res.json();
+}
+
+export const api = {
+  // Health
+  health: () => request<HealthInfo>('/health'),
+
+  // Tasks
+  listTasks: (status?: string) =>
+    request<Task[]>(`/tasks${status ? `?status=${status}` : ''}`),
+  getTask: (id: string) => request<Task>(`/tasks/${id}`),
+  getTaskFull: (id: string) =>
+    request<{ task: Task; work_items: WorkItem[]; messages: Message[] }>(`/tasks/${id}/full`),
+  createTask: (body: {
+    title: string; description: string; workspace_path: string;
+    group_id?: string; config?: Record<string, any>;
+  }) => request<Task>('/tasks', { method: 'POST', body: JSON.stringify(body) }),
+  abortTask: (id: string) => request<void>(`/tasks/${id}/abort`, { method: 'POST' }),
+  deleteTask: (id: string) => request<void>(`/tasks/${id}`, { method: 'DELETE' }),
+
+  // Work items
+  getWorkItem: (id: string) => request<WorkItem>(`/work-items/${id}`),
+  claimWorkItem: (id: string, body: { agent_profile_id: string; session_id: string }) =>
+    request<{ lock_acquired: boolean; lock_token: string }>(
+      `/work-items/${id}/claim`, { method: 'POST', body: JSON.stringify(body) }
+    ),
+  releaseWorkItem: (id: string) =>
+    request<void>(`/work-items/${id}/release`, { method: 'POST' }),
+  heartbeatWorkItem: (id: string) =>
+    request<void>(`/work-items/${id}/heartbeat`, { method: 'POST' }),
+  commitWorkItem: (id: string, body: {
+    what: string; why: string; how: string;
+    files_changed?: any[]; commit_sha?: string;
+    cost_usd?: number; duration_ms?: number;
+  }) => request<{ ok: boolean }>(
+    `/work-items/${id}/commit`, { method: 'POST', body: JSON.stringify(body) }
+  ),
+  submitDecision: (id: string, body: {
+    reviewer_profile_id: string; reviewer_session_id: string;
+    verdict: string; severity?: string; text?: string; commit_sha?: string;
+  }) => request<{ ok: boolean }>(
+    `/work-items/${id}/decision`, { method: 'POST', body: JSON.stringify(body) }
+  ),
+  submitSummary: (id: string, body: { summary: string }) =>
+    request<{ ok: boolean }>(`/work-items/${id}/summary`, {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+
+  // Messages
+  listMessages: (params: { task_id?: string; work_item_id?: string }) => {
+    const q = new URLSearchParams(params as any).toString();
+    return request<{ messages: Message[] }>(`/messages?${q}`);
+  },
+  postMessage: (body: Partial<Message> & { content: string }) =>
+    request<Message>('/messages', { method: 'POST', body: JSON.stringify(body) }),
+
+  // Agents
+  listProfiles: (role?: string) =>
+    request<AgentProfile[]>(`/agents/profiles${role ? `?role=${role}` : ''}`),
+  getProfile: (id: string) => request<AgentProfile>(`/agents/profiles/${id}`),
+  createProfile: (body: Partial<AgentProfile> & { id: string; display_name: string }) =>
+    request<AgentProfile>('/agents/profiles', { method: 'POST', body: JSON.stringify(body) }),
+  deleteProfile: (id: string) =>
+    request<void>(`/agents/profiles/${id}`, { method: 'DELETE' }),
+
+  listGroups: () => request<AgentGroup[]>('/agents/groups'),
+  getGroup: (id: string) => request<AgentGroup>(`/agents/groups/${id}`),
+  addGroupMember: (groupId: string, body: { agent_profile_id: string; role_in_group?: string }) =>
+    request<{ ok: boolean }>(`/agents/groups/${groupId}/members`, {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+  removeGroupMember: (groupId: string, agentId: string) =>
+    request<void>(`/agents/groups/${groupId}/members/${agentId}`, { method: 'DELETE' }),
+};
