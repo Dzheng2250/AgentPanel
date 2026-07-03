@@ -12,6 +12,10 @@
 4. **[DATA_MODEL.md](./DATA_MODEL.md)** — DB schema、SQLAlchemy 模型
 5. **[API.md](./API.md)** — REST + WebSocket 接口契约
 
+## 运维文档
+
+- **[DEPLOYMENT.md](./DEPLOYMENT.md)** — 部署、环境变量、平台说明、故障排查
+
 ## 参考文档
 
 - **[PITFALLS.md](./PITFALLS.md)** — 踩坑清单（SDK、多 agent、Web、本地、用户视角测试）
