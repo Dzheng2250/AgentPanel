@@ -266,7 +266,7 @@ reviewer 投票**首选通过 POST /api/messages**（type=decision）走统一�
 ### 10.1 连接
 
 ```
-ws://localhost:8000/ws
+ws://localhost:8765/ws
 ```
 
 ### 10.2 客户端 → 服务端

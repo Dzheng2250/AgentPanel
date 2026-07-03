@@ -23,8 +23,8 @@ cd backend
 uv sync                                 # 安装依赖（需要 uv >= 0.11）
 cp .env.example .env                     # 可选：改配置
 uv run python -m agent_panel.main       # 启动
-# → http://127.0.0.1:8000
-# → API docs: http://127.0.0.1:8000/docs
+# → http://127.0.0.1:8765
+# → API docs: http://127.0.0.1:8765/docs
 ```
 
 启动时会自动：

@@ -403,7 +403,7 @@ function useWebSocket(url: string) {
 
 ```ts
 // vite.config.ts
-server: { proxy: { "/ws": { target: "ws://localhost:8000", ws: true } } }
+server: { proxy: { "/ws": { target: "ws://localhost:8765", ws: true } } }
 ```
 
 ### 💡 G5. CORS
@@ -491,16 +491,16 @@ async with asyncio.timeout(120):
    uv run python -m agent_panel.main
    
    # 用户视角操作：创建任务 → 等 writer → 看 commit → 看 review → 看 done
-   curl -X POST http://localhost:8000/api/tasks -d '{...}'
+   curl -X POST http://localhost:8765/api/tasks -d '{...}'
    ```
    观察输出、错误、UX 流畅度。
 
 2. **后端阶段**：用 curl + websocat 模拟前端：
    ```bash
    # 模拟前端
-   curl http://localhost:8000/api/health
-   curl -X POST http://localhost:8000/api/messages -d '{...}'
-   websocat ws://localhost:8000/ws
+   curl http://localhost:8765/api/health
+   curl -X POST http://localhost:8765/api/messages -d '{...}'
+   websocat ws://localhost:8765/ws
    ```
    验证 WS 实时事件、@mention 唤醒、阶段切换。
 

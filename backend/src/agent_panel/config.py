@@ -22,7 +22,7 @@ class Settings(BaseSettings):
 
     # 服务
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = 8765   # 避开常见端口冲突（8000 容易被占）
 
     # 日志
     log_level: str = "INFO"

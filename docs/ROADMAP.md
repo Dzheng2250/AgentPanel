@@ -183,10 +183,10 @@ await lock.release(tok, reason="committed")
 
 **用户视角验收**：
 ```bash
-curl http://localhost:8000/api/health
+curl http://localhost:8765/api/health
 # {"status":"ok",...}
 
-curl -X POST http://localhost:8000/api/tasks \
+curl -X POST http://localhost:8765/api/tasks \
   -H "Content-Type: application/json" \
   -d '{"title":"...","description":"...","workspace_path":"/tmp","group_id":"software-dev"}'
 # 201 + task object
@@ -202,10 +202,10 @@ curl -X POST http://localhost:8000/api/tasks \
 **用户视角验收**：
 ```bash
 # 终端 1：连接 WS
-websocat ws://localhost:8000/ws
+websocat ws://localhost:8765/ws
 
 # 终端 2：触发事件
-curl -X POST http://localhost:8000/api/messages -d '{...}'
+curl -X POST http://localhost:8765/api/messages -d '{...}'
 
 # 终端 1 应该实时收到 message_created 事件
 ```
