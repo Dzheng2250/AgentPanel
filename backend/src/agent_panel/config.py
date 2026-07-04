@@ -6,6 +6,10 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# 锚到 backend/ 根（而不是 CWD），无论从哪里启动 daemon，
+# DB / 日志都落在 backend/data/ 下。.env 可以覆盖。
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
 
 class Settings(BaseSettings):
     """从环境变量 / .env 加载。"""
@@ -17,8 +21,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # 数据目录（统一在 backend/data/，避免 CWD 不同导致 DB 路径分裂）
-    agent_panel_data_dir: Path = Path("./backend/data")
+    agent_panel_data_dir: Path = _BACKEND_ROOT / "data"
 
     # 服务
     host: str = "127.0.0.1"
