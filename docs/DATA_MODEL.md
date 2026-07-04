@@ -706,7 +706,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy import event
 
 engine = create_async_engine(
-    "sqlite+aiosqlite:///./data/panel.db",
+    "sqlite+aiosqlite:///./backend/data/panel.db",
     echo=False,
     connect_args={"check_same_thread": False},
 )

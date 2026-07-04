@@ -72,6 +72,17 @@ def set_loop(loop: OrchestrationLoop) -> None:
 @router.post("", response_model=TaskOut, status_code=201)
 async def create_task(body: TaskCreate, session: AsyncSession = Depends(get_session)):
     import json
+    from pathlib import Path
+    from fastapi import HTTPException
+
+    # 校验 workspace_path 必须存在 —— 否则 agent session 会写到错的目录
+    # 或 daemon fallback 到 CWD，跟其他 role 撞 session
+    if not Path(body.workspace_path).is_dir():
+        raise HTTPException(
+            status_code=400,
+            detail=f"workspace_path does not exist or is not a directory: "
+                   f"{body.workspace_path!r}",
+        )
 
     repo = TaskRepo(session)
     task = await repo.create(

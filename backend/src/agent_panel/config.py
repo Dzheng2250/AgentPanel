@@ -17,8 +17,8 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # 数据目录
-    agent_panel_data_dir: Path = Path("./data")
+    # 数据目录（统一在 backend/data/，避免 CWD 不同导致 DB 路径分裂）
+    agent_panel_data_dir: Path = Path("./backend/data")
 
     # 服务
     host: str = "127.0.0.1"

@@ -63,6 +63,7 @@ class OrchestrationLoop:
                 return
             gr = GroupRepo(s)
             members = await gr.get_members(task.group_id)
+            member_ids = {m.agent_profile_id for m, _ in members}
             agent_profiles = [p for _, p in members if p.role != "user"]
 
         # 1. 给所有非 user role 启动 session（cwd=task.workspace_path）
@@ -82,6 +83,32 @@ class OrchestrationLoop:
                 )
             except Exception as e:
                 log.warning(f"start_new_task: failed to start {profile.id}: {e}")
+                # 把失败也写到 events 表（用户能在 UI / API 看到）
+                try:
+                    async with SessionLocal() as s:
+                        await EventRepo(s).append(
+                            "agent.start_failed",
+                            actor_id=profile.id,
+                            task_id=task_id,
+                            payload={
+                                "profile_id": profile.id,
+                                "cwd": task.workspace_path,
+                                "error": str(e),
+                                "error_type": type(e).__name__,
+                            },
+                        )
+                        await s.commit()
+                    log.info(f"start_new_task: recorded start_failed event for {profile.id}")
+                except Exception as ee:
+                    log.exception(f"failed to record start_failed event: {ee}")
+
+        # 2. 只有 coordinator 在 group 内时，才发 aligning（不强制掺一脚）
+        if "coordinator" not in member_ids:
+            log.info(
+                f"start_new_task: coordinator not in group[{task.group_id}] members, "
+                f"skipping aligning bootstrap"
+            )
+            return
 
         coord = self.agents.get("coordinator")
         if coord is None:

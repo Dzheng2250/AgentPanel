@@ -191,15 +191,22 @@ class MessageRouter:
         try:
             # 1. 如果 agent 还没启动（首次被 @），先启动 backend session
             if agent.ctx.session is None:
-                # 从 task 取 workspace
-                from agent_panel.db.repo import TaskRepo
-                from agent_panel.db.session import SessionLocal
-                cwd = str(Path.cwd())
+                # 从 task 取 workspace（**不** fallback 到 daemon CWD——
+                # 否则 session 会写到错的目录，跟其他 role 撞）
+                cwd: str | None = None
                 if msg.task_id:
+                    from agent_panel.db.repo import TaskRepo
+                    from agent_panel.db.session import SessionLocal
                     async with SessionLocal() as s:
                         t = await TaskRepo(s).get(msg.task_id)
                         if t:
                             cwd = t.workspace_path
+                if not cwd:
+                    log.error(
+                        f"agent [{agent.profile.id}] cannot start: "
+                        f"msg.task_id={msg.task_id} not found or has no workspace"
+                    )
+                    return
                 log.info(f"starting agent [{agent.profile.id}] at cwd={cwd}")
                 await agent.start(cwd=cwd)
 

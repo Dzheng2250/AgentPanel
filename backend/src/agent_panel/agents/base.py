@@ -76,15 +76,18 @@ class Agent:
         role 的 system_prompt 只在 session 创建时注入一次（用 preset+append
         保留 Claude Code 工具能力）。后续 wake_with() 只传任务上下文，不再
         重复拼 system_prompt 拼到 user message 里。
+
+        Raises:
+            ValueError: 如果 cwd 不存在（**绝不** fallback 到 daemon CWD，
+                否则 session 会被静默写到错的目录，跟其他 role 的 session 撞）
         """
         from pathlib import Path
         cwd_path = Path(cwd)
         if not cwd_path.exists():
-            fallback = str(Path.cwd())
-            log.warning(
-                f"agent [{self.profile.id}] cwd '{cwd}' not found, fallback to {fallback}"
+            raise ValueError(
+                f"agent [{self.profile.id}] cwd does not exist: '{cwd}'. "
+                f"Fix the task.workspace_path before retrying."
             )
-            cwd = fallback
 
         # role system_prompt 包装成 preset+append（保留 Claude Code 工具能力）
         role_sp = (self.profile.system_prompt or "").strip()
@@ -107,6 +110,10 @@ class Agent:
             cwd=cwd,
             options=opts,
             resume_session_id=resume_sid,
+            # 把 role 名 + 人设传进 backend → 由 backend 一次性注入到 SDK
+            # system_prompt（保留 Claude Code 工具能力，session 启动时一次）
+            role_name=self.profile.display_name or self.profile.id,
+            role_sp=role_sp,
         )
         log.info(
             f"agent [{self.profile.id}] started, "

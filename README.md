@@ -28,7 +28,7 @@ uv run python -m agent_panel.main       # 启动
 ```
 
 启动时会自动：
-- 创建 SQLite 数据库（`backend/src/data/panel.db`，WAL 模式）
+- 创建 SQLite 数据库（`backend/data/panel.db`，WAL 模式）
 - Seed 12 个预定义 agent profiles + 1 个 `software-dev` group
 - 启动 Coordinator（用本地 Claude Code CLI）
 
