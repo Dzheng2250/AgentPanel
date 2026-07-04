@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from pathlib import Path
 
 from agent_panel.agents.architect import ArchitectAgent
 from agent_panel.agents.base import Agent
 from agent_panel.agents.coordinator import CoordinatorAgent
 from agent_panel.agents.reviewer import ReviewerAgent
 from agent_panel.agents.writer import WriterAgent
-from agent_panel.backends import AgentBackend, available_backends, get_backend
+from agent_panel.backends import AgentRuntimeService, available_backends, get_provider
+from agent_panel.db.models import AgentProfile
 from agent_panel.db.repo import AgentRepo
 from agent_panel.db.session import SessionLocal
-from agent_panel.db.models import AgentProfile
 from agent_panel.prompts.loader import PromptLoader
 
 log = logging.getLogger(__name__)
@@ -27,7 +25,7 @@ class AgentManager:
         self.loader = prompt_loader
         self.default_backend = default_backend
         self._agents: dict[str, Agent] = {}
-        self._backends: dict[str, AgentBackend] = {}
+        self._runtimes: dict[str, AgentRuntimeService] = {}
         self._event_writer = None
         self._repo_getter = None
 
@@ -49,11 +47,11 @@ class AgentManager:
             raise KeyError(f"profile not found: {profile_id}")
 
         backend_name = profile.backend if profile.backend != "null" else self.default_backend
-        if backend_name not in self._backends:
-            self._backends[backend_name] = get_backend(backend_name)
+        if backend_name not in self._runtimes:
+            self._runtimes[backend_name] = AgentRuntimeService(get_provider(backend_name))
 
-        backend = self._backends[backend_name]
-        agent = self._make_agent(profile, backend)
+        runtime = self._runtimes[backend_name]
+        agent = self._make_agent(profile, runtime)
         if self._event_writer:
             agent.attach_event_writer(self._event_writer)
         if self._repo_getter:
@@ -61,17 +59,17 @@ class AgentManager:
         self._agents[profile_id] = agent
         return agent
 
-    def _make_agent(self, profile: AgentProfile, backend: AgentBackend) -> Agent:
+    def _make_agent(self, profile: AgentProfile, runtime: AgentRuntimeService) -> Agent:
         if profile.id == "coordinator":
-            return CoordinatorAgent(profile=profile, backend=backend, prompt_loader=self.loader)
+            return CoordinatorAgent(profile=profile, runtime=runtime, prompt_loader=self.loader)
         if profile.role == "writer":
-            return WriterAgent(profile=profile, backend=backend, prompt_loader=self.loader)
+            return WriterAgent(profile=profile, runtime=runtime, prompt_loader=self.loader)
         if profile.role == "reviewer":
-            return ReviewerAgent(profile=profile, backend=backend, prompt_loader=self.loader)
+            return ReviewerAgent(profile=profile, runtime=runtime, prompt_loader=self.loader)
         if profile.role in ("planner", "facilitator"):
-            return ArchitectAgent(profile=profile, backend=backend, prompt_loader=self.loader)
+            return ArchitectAgent(profile=profile, runtime=runtime, prompt_loader=self.loader)
         # default / custom
-        return Agent(profile=profile, backend=backend, prompt_loader=self.loader)
+        return Agent(profile=profile, runtime=runtime, prompt_loader=self.loader)
 
     async def _load_profile(self, profile_id: str) -> AgentProfile | None:
         async with SessionLocal() as s:
@@ -91,4 +89,4 @@ class AgentManager:
             except Exception as e:
                 log.warning(f"agent {agent.profile.id} shutdown error: {e}")
         self._agents.clear()
-        self._backends.clear()
+        self._runtimes.clear()

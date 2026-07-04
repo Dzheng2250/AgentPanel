@@ -7,18 +7,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from agent_panel.backends import (
-    AgentBackend,
-    BackendEvent,
-    BackendOptions,
-    BackendResponse,
-    SessionHandle,
-    get_backend,
+    AgentRuntimeService,
+    PermissionPolicy,
+    ProviderError,
+    ProviderSessionRef,
+    RuntimeEvent,
+    SessionCreateRequest,
+    TurnRequest,
 )
 from agent_panel.db.models import AgentProfile
 from agent_panel.prompts.loader import PromptLoader, SnapshotContext
@@ -31,17 +31,17 @@ class AgentContext:
     """Agent 运行时的可变状态。"""
 
     profile: AgentProfile
-    session: SessionHandle | None = None
+    session: ProviderSessionRef | None = None
     is_streaming: bool = False
-    current_text: str = ""                      # 累积当前 wake 的文本
-    task_id: str | None = None                  # 当前 wake 关联的 task
-    work_item_id: str | None = None              # 当前 wake 关联的 WI
+    current_text: str = ""  # 累积当前 wake 的文本
+    task_id: str | None = None  # 当前 wake 关联的 task
+    work_item_id: str | None = None  # 当前 wake 关联的 WI
     current_work_item_id: str | None = None
     pending_messages: list[dict[str, Any]] = field(default_factory=list)
     last_active_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
     # 启动 session 时注入一次的 system_prompt（preset+append dict 或 str）
     # wake_with() 不会重发这个；只发任务上下文
-    system_prompt: str | dict = ""
+    system_prompt: str = ""
 
 
 class Agent:
@@ -51,15 +51,15 @@ class Agent:
         self,
         *,
         profile: AgentProfile,
-        backend: AgentBackend,
+        runtime: AgentRuntimeService,
         prompt_loader: PromptLoader,
         context_factory: Any | None = None,
     ):
         self.profile = profile
-        self.backend = backend
+        self.runtime = runtime
         self.loader = prompt_loader
         self.ctx = AgentContext(profile=profile)
-        self._write_event: Any = None   # 注入：用于广播 event 到 WS
+        self._write_event: Any = None  # 注入：用于广播 event 到 WS
         self._repo_getter: Any = None  # 注入：用于拿 DB session
 
     def attach_event_writer(self, writer: Any) -> None:
@@ -71,85 +71,57 @@ class Agent:
         self._repo_getter = getter
 
     async def start(self, *, cwd: str) -> None:
-        """启动 backend session，并在 session 启动时注入 role 的 system_prompt。
-
-        role 的 system_prompt 只在 session 创建时注入一次（用 preset+append
-        保留 Claude Code 工具能力）。后续 wake_with() 只传任务上下文，不再
-        重复拼 system_prompt 拼到 user message 里。
-
-        Raises:
-            ValueError: 如果 cwd 不存在（**绝不** fallback 到 daemon CWD，
-                否则 session 会被静默写到错的目录，跟其他 role 的 session 撞）
-        """
+        """Open or restore this profile's provider session."""
+        import json
         from pathlib import Path
-        cwd_path = Path(cwd)
-        if not cwd_path.exists():
+
+        if not Path(cwd).exists():
             raise ValueError(
                 f"agent [{self.profile.id}] cwd does not exist: '{cwd}'. "
-                f"Fix the task.workspace_path before retrying."
+                "Fix the task.workspace_path before retrying."
             )
-
-        # role system_prompt 包装成 preset+append（保留 Claude Code 工具能力）
         role_sp = (self.profile.system_prompt or "").strip()
-        system_prompt = (
-            {"type": "preset", "preset": "claude_code", "append": role_sp}
-            if role_sp
-            else ""
+        bootstrap = (
+            f"## Role 人设（启动时已注入）\n\n{role_sp}\n\n---\n\n"
+            f"## Session 启动上下文\n\n- 角色: {self.profile.display_name or self.profile.id}\n"
+            f"- Profile ID: `{self.profile.id}`\n- 工作目录: `{cwd}`\n"
         )
-        # 缓存到 ctx，wake_with 不再重发
-        self.ctx.system_prompt = system_prompt
-
-        opts = BackendOptions(
-            system_prompt=system_prompt,
-            permission_mode="default",
-        )
-        # Look up existing session for this (profile, cwd)
-        resume_sid = await self._find_existing_session(cwd)
-        self.ctx.session = await self.backend.start_session(
-            profile_id=self.profile.id,
-            cwd=cwd,
-            options=opts,
-            resume_session_id=resume_sid,
-            # 把 role 名 + 人设传进 backend → 由 backend 一次性注入到 SDK
-            # system_prompt（保留 Claude Code 工具能力，session 启动时一次）
-            role_name=self.profile.display_name or self.profile.id,
-            role_sp=role_sp,
+        self.ctx.system_prompt = bootstrap
+        provider_options = json.loads(self.profile.backend_config_json or "{}")
+        self.ctx.session, resumed = await self.runtime.open_session(
+            SessionCreateRequest(
+                profile_id=self.profile.id,
+                cwd=cwd,
+                system_instruction=bootstrap,
+                permission_policy=PermissionPolicy(),
+                provider_options=provider_options,
+            )
         )
         log.info(
-            f"agent [{self.profile.id}] started, "
-            f"session={self.ctx.session.session_id[:8]}... "
-            f"({'resumed' if resume_sid else 'bootstrapped'})"
+            f"agent [{self.profile.id}] started, session={self.ctx.session.external_id[:8]}... "
+            f"({'resumed' if resumed else 'bootstrapped'})"
         )
-
-    async def _find_existing_session(self, cwd: str) -> str | None:
-        """查 DB 看 (profile_id, cwd) 是否有已 bootstrap 的 session。"""
-        from agent_panel.db.models import AgentSession
-        from agent_panel.db.session import SessionLocal
-        from sqlalchemy import select
-
-        async with SessionLocal() as s:
-            stmt = (
-                select(AgentSession)
-                .where(
-                    AgentSession.agent_profile_id == self.profile.id,
-                    AgentSession.cwd == cwd,
-                )
-                .order_by(AgentSession.created_at.desc())
-                .limit(1)
-            )
-            row = (await s.execute(stmt)).scalar_one_or_none()
-            return row.session_id if row else None
 
     async def shutdown(self) -> None:
         """关闭 backend session。"""
         if self.ctx.session:
-            await self.backend.shutdown(self.ctx.session)
+            await self.runtime.close_session(self.ctx.session)
             self.ctx.session = None
         log.info(f"agent [{self.profile.id}] shutdown")
 
     async def interrupt(self) -> None:
         if self.ctx.session and self.ctx.is_streaming:
-            await self.backend.interrupt(self.ctx.session)
+            await self._cancel_if_supported()
+
+    async def _cancel_if_supported(self) -> None:
+        if not self.ctx.session:
+            return
+        try:
+            await self.runtime.cancel_turn(self.ctx.session)
+        except ProviderError as exc:
+            if exc.code != "unsupported_capability":
+                raise
+            log.info("provider does not support turn cancellation; waiting for completion")
 
     async def wake_with(
         self,
@@ -169,7 +141,7 @@ class Agent:
             return
 
         if self.ctx.is_streaming:
-            await self.backend.interrupt(self.ctx.session)
+            await self._cancel_if_supported()
             await asyncio.sleep(0.1)
 
         # 把 task / WI 关联存到 ctx，_emit 用来写消息
@@ -185,36 +157,28 @@ class Agent:
         # 把 wake message 追加
         full_prompt += "\n\n---\n\n## 唤醒触发\n\n" + prompt_addition + "\n"
 
-        # resume 链路上 system_prompt 沿用 session 启动时的，这里传 "" 让
-        # backend 知道"不重设"（claude_code.py 的 _build_sdk_system_prompt
-        # 会把 "" 转为 None，让 SDK 用 session 自身锁定的 system_prompt）
-        opts = BackendOptions(
-            system_prompt="",
-            permission_mode="default",
-        )
-
         self.ctx.is_streaming = True
         try:
-            async for ev in self.backend.stream(
-                session=self.ctx.session,
-                prompt=full_prompt,
-                options=opts,
+            async for ev in self.runtime.run_turn(
+                self.ctx.session,
+                TurnRequest(prompt=full_prompt, permission_policy=PermissionPolicy()),
             ):
                 await self._emit(ev)
         finally:
             self.ctx.is_streaming = False
             self.ctx.last_active_at = datetime.utcnow().isoformat() + "Z"
 
-    async def _emit(self, ev: BackendEvent) -> None:
+    async def _emit(self, ev: RuntimeEvent) -> None:
         """处理 backend event：存 DB + 广播 WS。"""
         from datetime import datetime as _dt
-        from agent_panel.db.session import SessionLocal
+
         from agent_panel.db.repo import MessageRepo
+        from agent_panel.db.session import SessionLocal
 
         ts = _dt.utcnow().isoformat() + "Z"
 
-        # 1. 把 BackendEvent 转成 WS payload 格式
-        if ev.type == "text":
+        # 1. 把 RuntimeEvent 转成 WS payload 格式
+        if ev.type == "text_delta":
             payload = {
                 "type": "agent_stream",
                 "agent_profile_id": self.profile.id,
@@ -225,7 +189,7 @@ class Agent:
             # 2. 累积完整文本
             self.ctx.current_text = (self.ctx.current_text or "") + (ev.data or "")
 
-        elif ev.type == "thinking":
+        elif ev.type == "thinking_delta":
             payload = {
                 "type": "agent_stream",
                 "agent_profile_id": self.profile.id,
@@ -234,7 +198,7 @@ class Agent:
                 "ts": ts,
             }
 
-        elif ev.type == "tool_use":
+        elif ev.type == "tool_started":
             payload = {
                 "type": "agent_stream",
                 "agent_profile_id": self.profile.id,
@@ -243,7 +207,7 @@ class Agent:
                 "ts": ts,
             }
 
-        elif ev.type == "result":
+        elif ev.type in {"completed", "failed"}:
             d = ev.data or {}
             # 3. 关键：result 时把累积的 text 写进 messages 表
             full_text = self.ctx.current_text or ""
@@ -263,25 +227,31 @@ class Agent:
                             work_item_id=work_item_id,
                         )
                         await s.commit()
-                        log.info(f"agent [{self.profile.id}] stored response: {len(full_text)} chars")
+                        log.info(
+                            f"agent [{self.profile.id}] stored response: {len(full_text)} chars"
+                        )
                         # 4. 推 message_created 给 WS
                         if self._write_event and asyncio.iscoroutinefunction(self._write_event):
-                            asyncio.create_task(self._write_event({
-                                "type": "message_created",
-                                "message": {
-                                    "id": msg.id,
-                                    "task_id": task_id,
-                                    "work_item_id": work_item_id,
-                                    "author_id": msg.author_id,
-                                    "author_type": msg.author_type,
-                                    "type": msg.type,
-                                    "content": msg.content,
-                                    "mentions": [],
-                                    "attachments": [],
-                                    "interrupt": False,
-                                    "created_at": msg.created_at,
-                                },
-                            }))
+                            asyncio.create_task(
+                                self._write_event(
+                                    {
+                                        "type": "message_created",
+                                        "message": {
+                                            "id": msg.id,
+                                            "task_id": task_id,
+                                            "work_item_id": work_item_id,
+                                            "author_id": msg.author_id,
+                                            "author_type": msg.author_type,
+                                            "type": msg.type,
+                                            "content": msg.content,
+                                            "mentions": [],
+                                            "attachments": [],
+                                            "interrupt": False,
+                                            "created_at": msg.created_at,
+                                        },
+                                    }
+                                )
+                            )
                 except Exception as e:
                     log.exception(f"failed to store agent response: {e}")
             # 5. 推 cost 更新
@@ -297,7 +267,7 @@ class Agent:
             return  # 忽略其他类型
 
         # 6. 广播（除 message_created 已在上面异步发出）
-        if self._write_event and ev.type != "result":
+        if self._write_event and ev.type not in {"completed", "failed"}:
             try:
                 if asyncio.iscoroutinefunction(self._write_event):
                     asyncio.create_task(self._write_event(payload))

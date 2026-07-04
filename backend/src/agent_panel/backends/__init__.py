@@ -1,40 +1,55 @@
-"""AgentBackend 抽象层。"""
+"""Provider-neutral agent runtime."""
 
-from __future__ import annotations
-
-from .base import (
-    AgentBackend,
-    BackendEvent,
-    BackendOptions,
-    BackendResponse,
-    SessionHandle,
-    SessionInfo,
-    available_backends,
-    get_backend,
-    register_backend,
+from agent_panel.backends.claude_provider import ClaudeCodeProvider
+from agent_panel.backends.codex import CodexProvider
+from agent_panel.backends.opencode import OpenCodeProvider
+from agent_panel.backends.provider import (
+    AgentProvider,
+    ProviderDescriptor,
+    available_providers,
+    get_provider,
+    register_provider,
+    registered_providers,
 )
-from .claude_code import ClaudeCodeBackend
-from .codex import CodexBackend
-from .opencode import OpenCodeBackend
-
-__all__ = [
-    "AgentBackend",
-    "BackendEvent",
-    "BackendOptions",
-    "BackendResponse",
-    "SessionHandle",
-    "SessionInfo",
-    "available_backends",
-    "get_backend",
-    "register_backend",
-    "ClaudeCodeBackend",
-    "CodexBackend",
-    "OpenCodeBackend",
-]
+from agent_panel.backends.runtime import AgentRuntimeService
+from agent_panel.backends.types import (
+    PermissionPolicy,
+    ProviderCapabilities,
+    ProviderError,
+    ProviderSessionRef,
+    RuntimeEvent,
+    RuntimeResponse,
+    SessionCreateRequest,
+    TurnRequest,
+)
 
 
 def register_builtin_backends() -> None:
-    """注册所有内置 backend。"""
-    register_backend("claude-code", ClaudeCodeBackend)
-    register_backend("codex", CodexBackend)
-    register_backend("opencode", OpenCodeBackend)
+    register_provider("claude-code", ClaudeCodeProvider)
+    register_provider("codex", CodexProvider, implemented=False)
+    register_provider("opencode", OpenCodeProvider, implemented=False)
+
+
+def available_backends() -> list[str]:
+    return available_providers()
+
+
+__all__ = [
+    "AgentProvider",
+    "AgentRuntimeService",
+    "PermissionPolicy",
+    "ProviderCapabilities",
+    "ProviderDescriptor",
+    "ProviderError",
+    "ProviderSessionRef",
+    "RuntimeEvent",
+    "RuntimeResponse",
+    "SessionCreateRequest",
+    "TurnRequest",
+    "available_backends",
+    "available_providers",
+    "get_provider",
+    "register_builtin_backends",
+    "register_provider",
+    "registered_providers",
+]

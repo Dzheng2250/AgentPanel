@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 
 from agent_panel.agents.base import Agent
-from agent_panel.db.models import AgentProfile
 
 log = logging.getLogger(__name__)
 
@@ -26,7 +25,7 @@ class ReviewerAgent(Agent):
         task_title: str,
     ) -> None:
         """评审一个 commit。"""
-        from agent_panel.backends import BackendOptions
+        from agent_panel.backends import PermissionPolicy, TurnRequest
         from agent_panel.prompts.loader import SnapshotContext
 
         snap = SnapshotContext(
@@ -39,19 +38,11 @@ class ReviewerAgent(Agent):
             work_item_description=work_item_description,
             work_item_status="reviewing",
             trigger_reason="new_commit",
-            extra={"commit_what": commit.get("what", ""),
-                   "commit_why": commit.get("why", ""),
-                   "commit_how": commit.get("how", "")},
-        )
-
-        # 关键：reviewer 用 resume= 加载 writer session（看历史）
-        # 通过 backend.resume 而不是 start_session
-        # system_prompt="" 让 backend 沿用 session 自身锁定的（启动时已注入）
-        opts = BackendOptions(
-            system_prompt="",
-            permission_mode="default",
-            max_turns=2,
-            # resume 通过 extra 传
+            extra={
+                "commit_what": commit.get("what", ""),
+                "commit_why": commit.get("why", ""),
+                "commit_how": commit.get("how", ""),
+            },
         )
 
         prompt = await self.loader.build_context_only(
@@ -67,13 +58,20 @@ class ReviewerAgent(Agent):
             f"**SHA**: {commit.get('sha', '(no git commit)')}\n"
         )
 
+        # Temporary compatibility: review in the writer's provider session.
+        writer_session = await self.runtime.restore_external_session(
+            external_id=writer_session_id,
+            profile_id="writer-session",
+            cwd=workspace,
+        )
+        self.ctx.task_id = task_id
+        self.ctx.work_item_id = work_item_id
+        self.ctx.current_text = ""
         self.ctx.is_streaming = True
         try:
-            async for ev in self.backend.resume(
-                session_id=writer_session_id,
-                cwd=workspace,
-                prompt=prompt,
-                options=opts,
+            async for ev in self.runtime.run_turn(
+                writer_session,
+                TurnRequest(prompt=prompt, permission_policy=PermissionPolicy(), max_turns=2),
             ):
                 await self._emit(ev)
         finally:

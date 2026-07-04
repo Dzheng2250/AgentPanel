@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from agent_panel.backends import (
+    AgentRuntimeService,
+    PermissionPolicy,
+    ProviderCapabilities,
+    ProviderError,
+    ProviderSessionRef,
+    RuntimeEvent,
+    SessionCreateRequest,
+    TurnRequest,
+    available_backends,
+    get_provider,
+    register_builtin_backends,
+)
+from agent_panel.backends.claude_provider import ClaudeCodeProvider
+
+
+class FakeProvider:
+    name = "fake"
+
+    def __init__(self):
+        self.created = 0
+        self.restored = 0
+
+    def capabilities(self):
+        return ProviderCapabilities()
+
+    async def health_check(self):
+        return True
+
+    async def create_session(self, request):
+        self.created += 1
+        return ProviderSessionRef("fake", "sid-new", request.profile_id, request.cwd)
+
+    async def restore_session(self, session):
+        self.restored += 1
+        return session
+
+    async def run_turn(self, session, request):
+        yield RuntimeEvent("text_delta", "hello")
+        yield RuntimeEvent("completed", {"total_cost_usd": 0.2, "duration_ms": 10})
+
+    async def cancel_turn(self, session):
+        return None
+
+    async def close_session(self, session):
+        return None
+
+
+class ScalarResult:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar_one_or_none(self):
+        return self.value
+
+
+class FakeDbSession:
+    def __init__(self, existing=None):
+        self.existing = existing
+        self.added = []
+        self.commits = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def execute(self, statement):
+        return ScalarResult(self.existing)
+
+    def add(self, row):
+        self.added.append(row)
+
+    async def commit(self):
+        self.commits += 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_creates_persists_and_aggregates(monkeypatch):
+    provider = FakeProvider()
+    runtime = AgentRuntimeService(provider)
+    sessions = [FakeDbSession(), FakeDbSession()]
+    monkeypatch.setattr(
+        "agent_panel.backends.runtime.SessionLocal",
+        lambda: sessions.pop(0),
+    )
+
+    ref, resumed = await runtime.open_session(
+        SessionCreateRequest(profile_id="writer", cwd="D:/workspace"),
+    )
+    response = await runtime.run_turn_complete(ref, TurnRequest(prompt="work"))
+
+    assert resumed is False
+    assert provider.created == 1
+    assert response.text == "hello"
+    assert response.cost_usd == 0.2
+
+
+@pytest.mark.asyncio
+async def test_runtime_restores_existing_session(monkeypatch):
+    provider = FakeProvider()
+    runtime = AgentRuntimeService(provider)
+    row = SimpleNamespace(session_id="sid-old", metadata_json="{}", cwd="D:/workspace")
+    monkeypatch.setattr(
+        "agent_panel.backends.runtime.SessionLocal",
+        lambda: FakeDbSession(existing=row),
+    )
+
+    ref, resumed = await runtime.open_session(
+        SessionCreateRequest(profile_id="writer", cwd="D:/workspace"),
+    )
+
+    assert resumed is True
+    assert ref.external_id == "sid-old"
+    assert provider.restored == 1
+    assert provider.created == 0
+
+
+def test_registry_only_advertises_implemented_provider():
+    register_builtin_backends()
+    assert available_backends() == ["claude-code"]
+    assert get_provider("claude-code").name == "claude-code"
+    with pytest.raises(ProviderError, match="not implemented"):
+        get_provider("codex")
+
+
+@pytest.mark.asyncio
+async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
+    seen_options = []
+
+    class Options:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+            seen_options.append(kwargs)
+
+    class ResultMessage:
+        def __init__(self, session_id="claude-sid", is_error=False):
+            self.session_id = session_id
+            self.is_error = is_error
+            self.errors = []
+            self.subtype = "success"
+            self.duration_ms = 12
+            self.num_turns = 1
+            self.total_cost_usd = 0.1
+            self.usage = {"output_tokens": 3}
+            self.result = "done"
+
+    class TextBlock:
+        def __init__(self, text):
+            self.text = text
+
+    class ToolUseBlock:
+        pass
+
+    class ToolResultBlock:
+        pass
+
+    class AssistantMessage:
+        def __init__(self, content):
+            self.content = content
+
+    class Client:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            return None
+
+        async def disconnect(self):
+            return None
+
+        async def query(self, prompt):
+            self.prompt = prompt
+
+        async def receive_response(self):
+            if hasattr(self.options, "resume"):
+                yield AssistantMessage([TextBlock("answer")])
+            yield ResultMessage()
+
+    sdk = SimpleNamespace(
+        AssistantMessage=AssistantMessage,
+        ClaudeAgentOptions=Options,
+        ClaudeSDKClient=Client,
+        ResultMessage=ResultMessage,
+        TextBlock=TextBlock,
+        ToolUseBlock=ToolUseBlock,
+        ToolResultBlock=ToolResultBlock,
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+
+    provider = ClaudeCodeProvider()
+    ref = await provider.create_session(
+        SessionCreateRequest(
+            profile_id="writer",
+            cwd="D:/workspace",
+            system_instruction="role",
+        )
+    )
+    events = [event async for event in provider.run_turn(ref, TurnRequest(prompt="next"))]
+
+    assert ref.external_id == "claude-sid"
+    assert seen_options[0]["system_prompt"]["preset"] == "claude_code"
+    assert seen_options[1]["resume"] == "claude-sid"
+    assert seen_options[1]["system_prompt"] is None
+    assert [event.type for event in events] == [
+        "text_delta",
+        "usage",
+        "completed",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_claude_rejects_unmapped_permission_policy():
+    provider = ClaudeCodeProvider()
+    with pytest.raises(ProviderError, match="Unsupported permission"):
+        await provider.create_session(
+            SessionCreateRequest(
+                profile_id="writer",
+                cwd=".",
+                permission_policy=PermissionPolicy(mode="read_only"),
+            )
+        )
