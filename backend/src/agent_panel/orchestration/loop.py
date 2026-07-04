@@ -124,6 +124,21 @@ class OrchestrationLoop:
             log.warning("coordinator not loaded, skipping aligning bootstrap")
             return
 
+        # Per docs/REQUIREMENTS.md §2：coordinator session 也按 task-bound。
+        # 如果 cache 里的 coord 还没 session（多数情况：第一次 wake），
+        # 按 task 启动一个新 session（lookup (coordinator, task_id)）。
+        if coord.ctx.session is None:
+            try:
+                await coord.start(cwd=task.workspace_path, task_id=task_id)
+                coord.ctx.task_id = task_id
+                log.info(
+                    f"start_new_task: coordinator session={coord.ctx.session.external_id[:8]}... "
+                    f"@ {task.workspace_path} task={task_id[:8]}"
+                )
+            except Exception as e:
+                log.warning(f"start_new_task: failed to start coordinator: {e}")
+                # 没 session 就别 wake 了——下条用户消息由 router lazy-start
+
         from agent_panel.prompts.loader import SnapshotContext
         snap = SnapshotContext(
             task_id=task_id,

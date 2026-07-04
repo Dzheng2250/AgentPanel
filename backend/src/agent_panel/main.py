@@ -103,15 +103,11 @@ async def lifespan(app: FastAPI):
     work_items_api.set_loop_and_lock(loop, lock)
     health_api.set_deps(agent_mgr, lock)
 
-    # 9. 预启动 coordinator（异步 fire-and-forget，让它在用户 cwd 上 ready）
-    async def _bootstrap_coord():
-        try:
-            coord = await agent_mgr.get_or_create_agent("coordinator")
-            await coord.bootstrap(cwd=str(Path.cwd()))
-        except Exception as e:
-            log.warning(f"coordinator bootstrap failed: {e}")
-    import asyncio
-    asyncio.create_task(_bootstrap_coord())
+    # 9. Coordinator 不再后台预启动（per docs/REQUIREMENTS.md §2）：
+    #    session 绑 task，每次 task 创建时 OrchestrationLoop.start_new_task 才
+    #    bootstrap 它，task_id 是该 task 的 ID。后端启动不再产生 task-less session。
+    #    第一次 wake（如果 task 还没建好）由 router _wake_agent 在
+    #    agent.ctx.session is None 时 lazy-start 并传 msg.task_id。
 
     log.info(f"agent-panel ready on http://{settings.host}:{settings.port}")
     log.info(f"logs: {settings.log_dir}/panel-*.log (LOG_LEVEL={settings.log_level})")
