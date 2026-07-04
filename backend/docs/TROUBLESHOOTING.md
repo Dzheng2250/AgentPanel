@@ -42,15 +42,15 @@ claude --version       # 应当有输出
 
 ```mermaid
 flowchart TD
-    Start([task 创建后 agent 没动]) --> Q1{backend log 有<br/>start_new_task: session=...?}
-    Q1 -->|No| A1[看 main.py lifespan:<br/>OrchestrationLoop.start_new_task 是否被调用？<br/>检查 api/tasks.py: asyncio.create_task]
-    Q1 -->|Yes| Q2{log 有<br/>agent xxx started?}
-    Q2 -->|No| A2[agent.start 失败 → 看 cwd 是否为目录 / Claude SDK 是否装]
-    Q2 -->|Yes| Q3{用户消息<br/>进 MessageRouter?}
-    Q3 -->|No| A3[看 api/messages.py:<br/>router 是否注入]
-    Q3 -->|Yes| Q4{wake_set 含目标 agent?}
-    Q4 -->|No| A4[group-scoped 过滤把 mentions 吃了<br/>group 必须包含该 agent_id]
-    Q4 -->|Yes| A5[看 _wake_agent log:<br/>agent.ctx.session 是否 None?<br/>router 应 lazy-start]
+    Start(["task 创建后 agent 没动"]) --> Q1{"backend log 有<br/>start_new_task: session=...?"}
+    Q1 -->|No| A1["看 main.py lifespan：<br/>OrchestrationLoop.start_new_task 是否被调用？<br/>检查 api/tasks.py：asyncio.create_task"]
+    Q1 -->|Yes| Q2{"log 有<br/>agent xxx started?"}
+    Q2 -->|No| A2["agent.start 失败 → 看 cwd 是否为目录 / Claude SDK 是否装"]
+    Q2 -->|Yes| Q3{"用户消息<br/>进 MessageRouter?"}
+    Q3 -->|No| A3["看 api/messages.py：<br/>router 是否注入"]
+    Q3 -->|Yes| Q4{"wake_set 含目标 agent?"}
+    Q4 -->|No| A4["group-scoped 过滤把 mentions 吃了<br/>group 必须包含该 agent_id"]
+    Q4 -->|Yes| A5["看 _wake_agent log：<br/>agent.ctx.session 是否 None？<br/>router 应 lazy-start"]
 ```
 
 ### 2.4 task UI 一直 "executing" 但没人响应

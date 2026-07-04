@@ -87,11 +87,11 @@ class SnapshotContext:
 
 ```mermaid
 flowchart LR
-    A[stage.md<br/>stages/executing.md] --> C[拼装结果]
-    B[_render_snapshot] --> C
-    D[trigger.md<br/>triggers/mentioned.md] --> C
+    A["stage.md<br/>stages/executing.md"] --> C["拼装结果"]
+    B["_render_snapshot"] --> C
+    D["trigger.md<br/>triggers/mentioned.md"] --> C
     E["## 唤醒触发<br/>[user/instruction] {content}"] --> C
-    C --> P[full_prompt<br/>发给 Claude SDK]
+    C --> P["full_prompt<br/>发给 Claude SDK"]
 ```
 
 注意 `role_sp` 不在拼装里 — 它在 `Agent.start` 时通过 `SessionCreateRequest.system_instruction` 一次性注入到 SDK 的 `system_prompt`。

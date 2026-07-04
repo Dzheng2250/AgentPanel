@@ -151,18 +151,18 @@ erDiagram
 
 ```mermaid
 flowchart LR
-    subgraph Lookup[open_session 查找逻辑]
-        Q[SELECT WHERE<br/>agent_profile_id = ?<br/>AND task_id = ?<br/>AND is_active = TRUE<br/>ORDER BY created_at DESC<br/>LIMIT 1]
+    subgraph Lookup["open_session 查找逻辑"]
+        Q["SELECT WHERE<br/>agent_profile_id = ?<br/>AND task_id = ?<br/>AND is_active = TRUE<br/>ORDER BY created_at DESC<br/>LIMIT 1"]
     end
 
-    subgraph Mutation[变化路径]
-        Insert[新建:<br/>is_active = True<br/>task_id 写入]
-        SoftDelete[删除 task:<br/>UPDATE is_active = False<br/>(保留 row)]
-        Rebind[切到新 task:<br/>同 Claude session_id<br/>换 task_id 列]
+    subgraph Mutation["变化路径"]
+        Insert["新建：<br/>is_active = True<br/>task_id 写入"]
+        SoftDelete["删除 task：<br/>UPDATE is_active = False<br/>（保留 row）"]
+        Rebind["切到新 task：<br/>同 Claude session_id<br/>换 task_id 列"]
     end
 
-    Q -->|找到| Return[返回 ProviderSessionRef<br/>resumed=True]
-    Q -->|没找到| New[provider.create_session<br/>+ AgentRepo.upsert_session<br/>resumed=False]
+    Q -->|找到| Return["返回 ProviderSessionRef<br/>resumed=True"]
+    Q -->|没找到| New["provider.create_session<br/>+ AgentRepo.upsert_session<br/>resumed=False"]
 ```
 
 ### 2.1 Key（v0.4 修订）

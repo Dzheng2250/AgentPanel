@@ -19,35 +19,35 @@ orchestration/
 
 ```mermaid
 flowchart TD
-    Start([POST /api/messages<br/>body: task_id, content, mentions])
-    Start --> SaveDB[Step 1: MessageRepo.create<br/>+ commit]
-    SaveDB --> Broadcast[Step 2: WS broadcast<br/>message_created]
-    Broadcast --> Resolve[Step 3: 反查 task.group<br/>_resolve_group_members]
+    Start(["POST /api/messages<br/>body: task_id, content, mentions"])
+    Start --> SaveDB["Step 1: MessageRepo.create<br/>+ commit"]
+    SaveDB --> Broadcast["Step 2: WS broadcast<br/>message_created"]
+    Broadcast --> Resolve["Step 3: 反查 task.group<br/>_resolve_group_members"]
 
-    Resolve -->|task 无 / group 找不到| Fallback[无 task_id 路径:<br/>wake 所有 @mention<br/>+ coordinator]
-    Resolve -->|task 存在| GroupScoped[group-scoped 路径]
+    Resolve -->|task 无 / group 找不到| Fallback["无 task_id 路径：<br/>wake 所有 @mention<br/>+ coordinator"]
+    Resolve -->|task 存在| GroupScoped["group-scoped 路径"]
 
-    GroupScoped --> Filter[Step 4a: mentions ∩ group<br/>非成员 log warning + 跳过]
-    Filter --> Auto[Step 4b: _pick_auto_wake]
+    GroupScoped --> Filter["Step 4a: mentions ∩ group<br/>非成员 log warning + 跳过"]
+    Filter --> Auto["Step 4b: _pick_auto_wake"]
 
-    Auto --> CheckBusy{任一 agent<br/>ctx.is_streaming<br/>== True?}
-    CheckBusy -->|Yes| SkipCoord[coordinator auto-wake<br/>跳过<br/>只收集]
-    CheckBusy -->|No| PickCoord[auto-wake = coordinator]
+    Auto --> CheckBusy{"任一 agent<br/>ctx.is_streaming<br/>== True?"}
+    CheckBusy -->|Yes| SkipCoord["coordinator auto-wake<br/>跳过<br/>只收集"]
+    CheckBusy -->|No| PickCoord["auto-wake = coordinator"]
 
-    SkipCoord --> Continue
-    PickCoord --> PickSingle{group 恰好 1 个<br/>非 user 成员?}
-    PickSingle -->|Yes| PickSingle2[auto-wake = 它]
-    PickSingle -->|No| PickNone[auto-wake = None]
-    
-    PickCoord --> Continue[累计 wake_set]
+    SkipCoord --> Continue["累计 wake_set"]
+    PickCoord --> PickSingle{"group 恰好 1 个<br/>非 user 成员?"}
+    PickSingle -->|Yes| PickSingle2["auto-wake = 它"]
+    PickSingle -->|No| PickNone["auto-wake = None"]
+
+    PickCoord --> Continue
     PickSingle2 --> Continue
     PickNone --> Continue
 
-    Continue --> WakeLoop[Step 5: for agent in wake_set:<br/>get_or_create → _wake_agent]
+    Continue --> WakeLoop["Step 5: for agent in wake_set:<br/>get_or_create → _wake_agent"]
     Fallback --> WakeLoop
-    WakeLoop --> Audit[Step 6: audit event]
+    WakeLoop --> Audit["Step 6: audit event"]
 
-    Audit --> Done([done])
+    Audit --> Done(["done"])
 ```
 
 ### 2.1 Group-scoped 规则（v0.3.1）
@@ -204,13 +204,13 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph Producers
-        Router[MessageRouter._safe_emit]
-        Agent[Agent._emit]
-        API[api endpoints]
+        Router["MessageRouter._safe_emit"]
+        Agent["Agent._emit"]
+        API["api endpoints"]
     end
-    
-    Hub[WSHub singleton<br/>ConnectionManager]
-    
+
+    Hub["WSHub singleton<br/>ConnectionManager"]
+
     subgraph Consumers
         Browser[Browser tabs<br/>/ws]
     end

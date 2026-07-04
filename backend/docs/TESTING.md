@@ -7,17 +7,17 @@
 
 ```mermaid
 flowchart TB
-    subgraph L1[L1: Unit]
-        M1[mock repo / provider<br/>assert 内部行为]
+    subgraph L1["L1: Unit"]
+        M1["mock repo / provider<br/>assert 内部行为"]
     end
-    subgraph L2[L2: Runtime integration]
-        M2[FakeDbSession<br/>FakeProvider<br/>真 runtime + mock SDK]
+    subgraph L2["L2: Runtime integration"]
+        M2["FakeDbSession<br/>FakeProvider<br/>真 runtime + mock SDK"]
     end
-    subgraph L3[L3: API integration]
-        M3[TestClient<br/>真 FastAPI app<br/>真 DB（临时文件）]
+    subgraph L3["L3: API integration"]
+        M3["TestClient<br/>真 FastAPI app<br/>真 DB（临时文件）"]
     end
-    subgraph L4[L4: E2E / CLI smoke]
-        M4[真 backend 进程<br/>真 Claude SDK<br/>run_mvp.py]
+    subgraph L4["L4: E2E / CLI smoke"]
+        M4["真 backend 进程<br/>真 Claude SDK<br/>run_mvp.py"]
     end
     L1 --> L2 --> L3 --> L4
 ```

@@ -53,29 +53,29 @@ flowchart LR
         WS[/ws WebSocket Hub]
     end
 
-    subgraph Core[Orchestration]
-        Router[MessageRouter\n@mention routing + busy-gate]
-        Loop[OrchestrationLoop\ncommit → review → quorum]
-        Quorum[evaluate_quorum]
-        Lock[WriterLock\nasyncio.Lock + watchdog]
+    subgraph Core["Orchestration"]
+        Router["MessageRouter<br/>@mention routing + busy-gate"]
+        Loop["OrchestrationLoop<br/>commit → review → quorum"]
+        Quorum["evaluate_quorum"]
+        Lock["WriterLock<br/>asyncio.Lock + watchdog"]
     end
 
-    subgraph Agents[Agent instances]
-        Coord[CoordinatorAgent]
-        Arch[ArchitectAgent]
-        Writer[WriterAgent]
-        Rev[ReviewerAgent]
+    subgraph Agents["Agent instances"]
+        Coord["CoordinatorAgent"]
+        Arch["ArchitectAgent"]
+        Writer["WriterAgent"]
+        Rev["ReviewerAgent"]
     end
 
-    subgraph Backends[Provider abstraction]
-        Runtime[AgentRuntimeService\nsession lookup/persist]
-        Claude[ClaudeCodeProvider]
-        Codex[CodexProvider\nstub]
-        OpenCode[OpenCodeProvider\nstub]
+    subgraph Backends["Provider abstraction"]
+        Runtime["AgentRuntimeService<br/>session lookup/persist"]
+        Claude["ClaudeCodeProvider"]
+        Codex["CodexProvider<br/>stub"]
+        OpenCode["OpenCodeProvider<br/>stub"]
     end
 
     subgraph Data
-        DB[(SQLite + WAL\npanel.db)]
+        DB[("SQLite + WAL<br/>panel.db")]
     end
 
     FE --> REST
