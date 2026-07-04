@@ -284,7 +284,11 @@ class OrchestrationLoop:
             await s.commit()
 
     async def _wake_writer_for_revision(self, work_item_id: str, review_text: str) -> None:
-        """找当前 WI 的 writer profile，让 TA 根据反馈修改。"""
+        """找当前 WI 的 writer profile，让 TA 根据反馈修改。
+
+        Per docs/REQUIREMENTS.md §3.2：本轮 wake 的 prompt 只用本轮的 review_text，
+        不再额外从 messages 表拉「最近 N 条」作为 history —— 那是 SDK/JSONL 的事。
+        """
         async with SessionLocal() as s:
             wi = await WorkItemRepo(s).get(work_item_id)
             if wi is None or wi.current_writer_profile_id is None:
@@ -294,16 +298,8 @@ class OrchestrationLoop:
             if task is None:
                 return
 
-        # 找最近的 comments
-        async with SessionLocal() as s:
-            msgs = await MessageRepo(s).list_for_work_item(work_item_id)
-            comments = [
-                {"author_id": m.author_id, "type": m.type, "content": m.content}
-                for m in msgs if m.type in ("decision", "text") and m.id != wi.id
-            ][-5:]
-
         await writer.revise_from_review(
-            comments=comments,
+            review_text=review_text,
             workspace=task.workspace_path,
             task_id=task.id,
             task_title=task.title,

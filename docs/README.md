@@ -7,10 +7,11 @@
 ## 核心文档（按"先读哪个"排序）
 
 1. **[../README.md](../README.md)** — 项目入口、quick start、目录结构、用法
-2. **[PROMPT_FRAMEWORK.md](./PROMPT_FRAMEWORK.md)** — ⭐ 角色定义 + 模板协议（核心，必读）
-3. **[ARCHITECTURE.md](./ARCHITECTURE.md)** — 系统架构图、模块划分、状态机
-4. **[DATA_MODEL.md](./DATA_MODEL.md)** — DB schema、SQLAlchemy 模型
-5. **[API.md](./API.md)** — REST + WebSocket 接口契约
+2. **[REQUIREMENTS.md](./REQUIREMENTS.md)** — ⭐ 范围契约（做什么 / 不做什么）。**代码对齐的唯一依据**。
+3. **[PROMPT_FRAMEWORK.md](./PROMPT_FRAMEWORK.md)** — 角色定义 + 模板协议
+4. **[ARCHITECTURE.md](./ARCHITECTURE.md)** — 系统架构图、模块划分、状态机
+5. **[DATA_MODEL.md](./DATA_MODEL.md)** — DB schema、SQLAlchemy 模型
+6. **[API.md](./API.md)** — REST + WebSocket 接口契约
 
 ## 运维文档
 

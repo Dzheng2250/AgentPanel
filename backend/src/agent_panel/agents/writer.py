@@ -48,11 +48,17 @@ class WriterAgent(Agent):
             trigger="mentioned",
         )
 
-    async def revise_from_review(self, *, comments: list[dict], workspace: str,
+    async def revise_from_review(self, *, review_text: str, workspace: str,
                                   task_id: str, task_title: str,
                                   work_item_id: str, work_item_title: str,
                                   work_item_description: str) -> None:
-        """reviewer 拒绝后，根据评论修改。"""
+        """reviewer 拒绝后，根据本轮 review_text 修改。
+
+        Per docs/REQUIREMENTS.md §3.2：
+        - SnapshotContext.recent_messages **不填** —— 跨 wake 记忆是 SDK/JSONL 的事
+        - 本轮 prompt_addition 只用本轮的 review_text（orchestrator 把上一轮的 verdict
+          text 透传过来，不再额外从 messages 表拉历史）
+        """
         from agent_panel.prompts.loader import SnapshotContext
         snap = SnapshotContext(
             task_id=task_id,
@@ -64,15 +70,10 @@ class WriterAgent(Agent):
             work_item_description=work_item_description,
             work_item_status="executing",
             trigger_reason="review_rejected",
-            recent_messages=comments,
-        )
-        comments_text = "\n".join(
-            f"- [{c.get('author_id', '?')}] {c.get('content', '')[:200]}"
-            for c in comments
         )
         prompt = (
-            f"reviewer 给了反馈，需要修改：\n\n{comments_text}\n\n"
-            f"请分析每条评论，修改代码，重新 commit。"
+            f"reviewer 给了反馈，需要修改：\n\n{review_text}\n\n"
+            f"请分析反馈，修改代码，重新 commit。"
         )
         await self.wake_with(
             prompt_addition=prompt,
