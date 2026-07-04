@@ -29,9 +29,12 @@ class MessageRouter:
     - @mention 列表里的非成员会被忽略（log warning）
     - 「auto-wake」（无 @mention 时的默认订阅者）：
         1. 若 coordinator 在该 group 内 → coordinator
+           **但若任何 agent 正在 streaming，则 coordinator 仅「收集」不唤醒**：
+           消息仍落 DB + WS 广播，但 coordinator 不会被 wake_with() 打断正在跑的 agent。
         2. 否则若 group 只有 1 个非 user 成员 → 它（如 minimal-test: assistant）
         3. 否则不自动 wake（要求显式 @mention）
     - 没有 task_id 的消息（system 类）按老逻辑：唤醒所有 @mention + coordinator
+    - 用户或 agent 显式 @coordinator → 始终真正 wake（不受 busy gate 影响）
     """
 
     def __init__(self, *, agent_manager=None, event_sink: EventSink | None = None):
@@ -58,15 +61,42 @@ class MessageRouter:
 
         规则：
         1. 若 coordinator 在 group 内 → coordinator
+           **但若任何 agent 当前还在 streaming，则跳过**
+           （避免反复 wake_with → interrupt 打断正在跑的 agent；
+            消息仍落 DB + WS 广播，coordinator 仅是「收集」）
         2. 否则若 group 恰好只有 1 个非 user 成员 → 它
         3. 否则 None
         """
         if "coordinator" in group_members and "coordinator" not in already_in:
-            return "coordinator"
+            if self._any_agent_busy():
+                log.info(
+                    "skip coordinator auto-wake: another agent is still streaming; "
+                    "message recorded for later review"
+                )
+            else:
+                return "coordinator"
         non_user = [m for m in group_members if m != "user"]
         if len(non_user) == 1 and non_user[0] not in already_in:
             return non_user[0]
         return None
+
+    def _any_agent_busy(self) -> bool:
+        """检查是否有任何 agent 当前还在 wake_with 的 stream 中（is_streaming=True）。
+
+        - True → coordinator auto-wake 应被跳过（只收集，不唤醒）
+        - False → coordinator 可被自动 wake
+        - agent_manager 不在 / 没有 agent → False（不影响系统行为）
+        """
+        if not self.agents:
+            return False
+        try:
+            for a in self.agents.all():
+                ctx = getattr(a, "ctx", None)
+                if ctx and getattr(ctx, "is_streaming", False):
+                    return True
+        except Exception as e:
+            log.warning(f"_any_agent_busy check failed: {e}")
+        return False
 
     async def dispatch(
         self,
