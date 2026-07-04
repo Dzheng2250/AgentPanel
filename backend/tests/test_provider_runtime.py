@@ -94,7 +94,7 @@ async def test_runtime_creates_persists_and_aggregates(monkeypatch):
     )
 
     ref, resumed = await runtime.open_session(
-        SessionCreateRequest(profile_id="writer", cwd="D:/workspace"),
+        SessionCreateRequest(profile_id="writer", cwd="D:/workspace", task_id="T-1"),
     )
     response = await runtime.run_turn_complete(ref, TurnRequest(prompt="work"))
 
@@ -108,14 +108,21 @@ async def test_runtime_creates_persists_and_aggregates(monkeypatch):
 async def test_runtime_restores_existing_session(monkeypatch):
     provider = FakeProvider()
     runtime = AgentRuntimeService(provider)
-    row = SimpleNamespace(session_id="sid-old", metadata_json="{}", cwd="D:/workspace")
+    # Row must carry task_id so the (profile_id, task_id, is_active=TRUE)
+    # lookup finds it. Tests the v0.4.x task-bound semantics.
+    row = SimpleNamespace(
+        session_id="sid-old",
+        metadata_json="{}",
+        cwd="D:/workspace",
+        task_id="T-1",
+    )
     monkeypatch.setattr(
         "agent_panel.backends.runtime.SessionLocal",
         lambda: FakeDbSession(existing=row),
     )
 
     ref, resumed = await runtime.open_session(
-        SessionCreateRequest(profile_id="writer", cwd="D:/workspace"),
+        SessionCreateRequest(profile_id="writer", cwd="D:/workspace", task_id="T-1"),
     )
 
     assert resumed is True
@@ -201,6 +208,7 @@ async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
         SessionCreateRequest(
             profile_id="writer",
             cwd="D:/workspace",
+            task_id="T-1",
             system_instruction="role",
         )
     )
@@ -225,6 +233,7 @@ async def test_claude_rejects_unmapped_permission_policy():
             SessionCreateRequest(
                 profile_id="writer",
                 cwd=".",
+                task_id="T-1",
                 permission_policy=PermissionPolicy(mode="read_only"),
             )
         )

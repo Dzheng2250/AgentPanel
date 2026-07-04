@@ -14,7 +14,7 @@
 
 | 关注点 | 说明 | 主要代码 |
 |---|---|---|
-| **A. session_id 映射** | `(agent_profile_id, cwd) → session_id`，保证同一 (role, workspace) 永远续同一 Claude 会话 | `agent_sessions` 表 + `Agent._find_existing_session` + `ClaudeCodeBackend.start_session` |
+| **A. session_id 映射** | `(agent_profile_id, task_id) → session_id`：每个 task 一个新 session | `agent_sessions` 表 + `AgentRuntimeService.open_session` + `Agent.start(cwd, task_id)` |
 | **B. prompt 内容设计** | 每次 wake 时拼什么文本进 Claude | `stages/*.md` / `triggers/*.md` 模板 + `SnapshotContext` 字段填充 + `prompt_addition` 内容 |
 | **C. 消息路由** | 哪条 user 消息唤醒哪些 agent | `MessageRouter.dispatch` (group-scoped, busy-gated) |
 | **D. CLI / SDK 桥接** | bootstrap 一个新 session，或 resume 已有 session | `ClaudeCodeBackend._bootstrap_session` / `backend.stream()` |
@@ -48,9 +48,11 @@
 | `wake_with()` 永远用 `self.ctx.session`，从不另开 | `Agent.wake_with` 直接读 `ctx.session`，不重新 select | 不会因重复 wake 而分裂 session |
 | 删 task = 软归档（`is_active=False`），不真删 Claude 的 session | task DELETE handler 第一步 `UPDATE ... SET is_active=False`，从不调用 CLI/proc 杀 session | jsonl 文件保留在 `~/.claude/projects/`；我们无视它 |
 
-> **例外（legacy）**：无 `task_id` 的 system-level 调用（如 coordinator bootstrap
-> 在 backend 启动时）走 `(profile_id, cwd)` fallback。运行时使用 task 的入口
-> 都必须传 `task_id`。
+> **类型层强制（v0.4.2+）**：`SessionCreateRequest.task_id` 和
+> `Agent.start(task_id=...)` 都是**必填**（无默认值）。空字符串会被
+> `Agent.start` 主动 raise。运行时不再有 `(profile, cwd)` 的 legacy fallback
+> —— 任何遗漏的 task_id 会在类型构造或 `start()` 调用处直接报错，迫使所有
+> caller 显式绑 task。
 
 ### 2.2 数据契约
 

@@ -79,6 +79,7 @@ async def run_smoke(
     session = await provider.create_session(SessionCreateRequest(
         profile_id="provider-smoke-test",
         cwd=str(cwd),
+        task_id=f"smoke-{run_id}",
         system_instruction=(
             "You are running a provider integration smoke test. "
             "Do not use tools and do not modify files. Reply exactly as requested. "

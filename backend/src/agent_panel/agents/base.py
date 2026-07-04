@@ -70,17 +70,21 @@ class Agent:
         """注入 repo 工厂。"""
         self._repo_getter = getter
 
-    async def start(self, *, cwd: str, task_id: str | None = None) -> None:
+    async def start(self, *, cwd: str, task_id: str) -> None:
         """Open or restore this profile's provider session.
 
         Per docs/REQUIREMENTS.md §2.1: session key = (profile_id, task_id).
-        Passing task_id scopes this session to one task; two tasks in the same
-        cwd get two separate sessions. Omitting task_id falls back to the
-        legacy (profile_id, cwd) lookup for system-level callers.
+        task_id is REQUIRED — every session is owned by one task. Two tasks
+        in the same cwd get two separate sessions.
         """
         import json
         from pathlib import Path
 
+        if not task_id:
+            raise ValueError(
+                f"agent [{self.profile.id}] start() requires task_id "
+                "(REQUIREMENTS §2.1: every session is task-bound)"
+            )
         if not Path(cwd).exists():
             raise ValueError(
                 f"agent [{self.profile.id}] cwd does not exist: '{cwd}'. "

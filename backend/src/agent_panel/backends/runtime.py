@@ -32,26 +32,23 @@ class AgentRuntimeService:
     ) -> tuple[ProviderSessionRef, bool]:
         """Open (or resume) the (profile, task) session.
 
-        Lookup rule (docs/REQUIREMENTS.md §2):
-        - If task_id given: match on (profile_id, task_id) AND is_active=True.
-          Tasks own their own sessions; a new task in the same cwd = fresh session.
-        - If task_id absent (system-level, legacy call): fall back to (profile_id, cwd).
-
+        Per docs/REQUIREMENTS.md §2.1: lookup = (profile_id, task_id, is_active=TRUE).
         Task delete only flips `is_active=False`; the underlying Claude jsonl
         is never touched (out of scope — that's Claude Code CLI's domain).
         """
         async with SessionLocal() as session:
-            stmt = select(AgentSession).where(
-                AgentSession.agent_profile_id == request.profile_id,
-                AgentSession.is_active.is_(True),
-            )
-            if request.task_id:
-                stmt = stmt.where(AgentSession.task_id == request.task_id)
-            else:
-                # Legacy fallback for system-level callers (no task scope)
-                stmt = stmt.where(AgentSession.cwd == request.cwd)
-            stmt = stmt.order_by(AgentSession.created_at.desc()).limit(1)
-            row = (await session.execute(stmt)).scalar_one_or_none()
+            row = (
+                await session.execute(
+                    select(AgentSession)
+                    .where(
+                        AgentSession.agent_profile_id == request.profile_id,
+                        AgentSession.task_id == request.task_id,
+                        AgentSession.is_active.is_(True),
+                    )
+                    .order_by(AgentSession.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
 
         if row is not None:
             metadata = json.loads(row.metadata_json or "{}")
@@ -116,7 +113,7 @@ class AgentRuntimeService:
     async def close_session(self, session: ProviderSessionRef) -> None:
         await self.provider.close_session(session)
 
-    async def _persist_session(self, ref: ProviderSessionRef, *, task_id: str | None = None) -> None:
+    async def _persist_session(self, ref: ProviderSessionRef, *, task_id: str) -> None:
         metadata = {"provider": ref.provider, **ref.metadata}
         async with SessionLocal() as session:
             existing = (
@@ -138,10 +135,10 @@ class AgentRuntimeService:
                     )
                 )
                 await session.commit()
-            elif task_id and existing.task_id != task_id:
+            elif existing.task_id != task_id:
                 # Existing row from a previous task; rebind to the new task.
-                # (Typically won't happen since open_session filters by task_id,
-                # but guards against race / legacy data.)
+                # Guards against races where the same Claude session_id is
+                # somehow issued twice.
                 existing.task_id = task_id
                 existing.is_active = True
                 await session.commit()

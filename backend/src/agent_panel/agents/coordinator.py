@@ -13,17 +13,15 @@ log = logging.getLogger(__name__)
 class CoordinatorAgent(Agent):
     """协调者。启动后一直在线，处理 aligning 阶段 + 阶段切换 + idle 检测。"""
 
-    async def bootstrap(self, *, cwd: str, task_id: str | None = None) -> None:
+    async def bootstrap(self, *, cwd: str, task_id: str) -> None:
         """启动 coordinator session。
 
-        新设计（v0.3.3+）：coordinator 也是 per-task 的 session。
-        传 task_id = 启动该 task 的 coordinator（查找/resume 都按 task 范围）。
-        不传 task_id = 系统级 coordinator（legacy (profile, cwd) lookup）。
+        Per REQUIREMENTS §2.1: coordinator session is also task-bound (v0.3.3+).
+        task_id is REQUIRED — even system-level coordinators belong to a task.
         """
         await self.start(cwd=cwd, task_id=task_id)
-        if task_id:
-            self.ctx.task_id = task_id
-        log.info(f"coordinator bootstrapped at {cwd} task={task_id or '(none)'}")
+        self.ctx.task_id = task_id
+        log.info(f"coordinator bootstrapped at {cwd} task={task_id[:8]}...")
 
     async def start_aligning_phase(self, *, task_id: str, task_title: str,
                                     task_description: str) -> None:
