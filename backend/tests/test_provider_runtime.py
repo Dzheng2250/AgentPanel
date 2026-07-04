@@ -82,6 +82,9 @@ class FakeDbSession:
     async def commit(self):
         self.commits += 1
 
+    async def flush(self):
+        return None
+
 
 @pytest.mark.asyncio
 async def test_runtime_creates_persists_and_aggregates(monkeypatch):
@@ -188,8 +191,9 @@ async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
             self.prompt = prompt
 
         async def receive_response(self):
-            if hasattr(self.options, "resume"):
-                yield AssistantMessage([TextBlock("answer")])
+            # v0.4.x: same client reused across bootstrap + run_turn, so
+            # always yield both an assistant message and a ResultMessage.
+            yield AssistantMessage([TextBlock("answer")])
             yield ResultMessage()
 
     sdk = SimpleNamespace(
@@ -215,9 +219,14 @@ async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
     events = [event async for event in provider.run_turn(ref, TurnRequest(prompt="next"))]
 
     assert ref.external_id == "claude-sid"
+    # Bootstrap constructs Options once with preset+append system_prompt.
     assert seen_options[0]["system_prompt"]["preset"] == "claude_code"
-    assert seen_options[1]["resume"] == "claude-sid"
-    assert seen_options[1]["system_prompt"] is None
+    # v0.4.x fix: ClaudeSDKClient is cached per session, so run_turn reuses
+    # the bootstrap client instead of constructing Options again. Only one
+    # Options() call total per session lifecycle.
+    assert len(seen_options) == 1, (
+        f"expected cached client reuse (1 Options), got {len(seen_options)}"
+    )
     assert [event.type for event in events] == [
         "text_delta",
         "usage",

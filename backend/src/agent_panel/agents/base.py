@@ -85,9 +85,9 @@ class Agent:
                 f"agent [{self.profile.id}] start() requires task_id "
                 "(REQUIREMENTS §2.1: every session is task-bound)"
             )
-        if not Path(cwd).exists():
+        if not Path(cwd).is_dir():
             raise ValueError(
-                f"agent [{self.profile.id}] cwd does not exist: '{cwd}'. "
+                f"agent [{self.profile.id}] cwd is not a directory: '{cwd}'. "
                 "Fix the task.workspace_path before retrying."
             )
         role_sp = (self.profile.system_prompt or "").strip()
@@ -219,6 +219,26 @@ class Agent:
                 "ts": ts,
             }
 
+        elif ev.type == "tool_finished":
+            # Tool 调用结果/错误（前一次 tool_started 的回执）
+            payload = {
+                "type": "agent_stream",
+                "agent_profile_id": self.profile.id,
+                "delta_type": "tool_finished",
+                "delta": ev.data or {},
+                "ts": ts,
+            }
+
+        elif ev.type == "usage":
+            # Token 用量 — 与 terminal 的 cost_update 不重复（这里是 per-delta）
+            payload = {
+                "type": "usage_update",
+                "agent_profile_id": self.profile.id,
+                "session_id": getattr(self.ctx.session, "session_id", ""),
+                "usage": ev.data or {},
+                "ts": ts,
+            }
+
         elif ev.type in {"completed", "failed"}:
             d = ev.data or {}
             # 3. 关键：result 时把累积的 text 写进 messages 表
@@ -266,20 +286,23 @@ class Agent:
                             )
                 except Exception as e:
                     log.exception(f"failed to store agent response: {e}")
-            # 5. 推 cost 更新
+            # 5. 推 cost 更新 —— 用 ctx.session_id 兜底（事件 data 里的 session_id 是 SDK 视角，与 ctx 一致）
             payload = {
                 "type": "cost_update",
                 "agent_profile_id": self.profile.id,
-                "session_id": getattr(self.ctx.session, "session_id", ""),
+                "session_id": (
+                    getattr(self.ctx.session, "session_id", "")
+                    or d.get("session_id", "")
+                ),
                 "delta_usd": d.get("total_cost_usd") or 0,
                 "total_usd": 0,  # v0.1 简化
                 "ts": ts,
             }
         else:
-            return  # 忽略其他类型
+            return  # 忽略未声明类型（approval_requested 等）
 
-        # 6. 广播（除 message_created 已在上面异步发出）
-        if self._write_event and ev.type not in {"completed", "failed"}:
+        # 6. 广播 —— terminal 事件也要广播（之前 guard 写错导致 cost_update 永不发出）
+        if self._write_event:
             try:
                 if asyncio.iscoroutinefunction(self._write_event):
                     asyncio.create_task(self._write_event(payload))

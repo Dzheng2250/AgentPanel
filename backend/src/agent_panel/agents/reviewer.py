@@ -10,7 +10,20 @@ log = logging.getLogger(__name__)
 
 
 class ReviewerAgent(Agent):
-    """Reviewer 角色：reviewer 用 resume= 加载 writer session 输出 verdict。"""
+    """Reviewer 角色：reviewer 用 resume= 加载 writer session 输出 verdict。
+
+    **重要**：reviewer 不持有 session —— 借 writer 的 session 用。借来的 session
+    必须不让 reviewer 关掉，否则 writer 后续 turn 就废了。
+    因此 override `shutdown()` / `interrupt()` 为 no-op。
+    """
+
+    async def shutdown(self) -> None:
+        """No-op: 不关闭借来的 writer session（runtime 拥有它）。"""
+        return
+
+    async def interrupt(self) -> None:
+        """No-op: 不打断 writer 的 stream。"""
+        return
 
     async def review_commit(
         self,
@@ -58,12 +71,14 @@ class ReviewerAgent(Agent):
             f"**SHA**: {commit.get('sha', '(no git commit)')}\n"
         )
 
-        # Temporary compatibility: review in the writer's provider session.
+        # 借 writer session —— profile_id 默认 ""（不冒充任何 profile 当 owner）
         writer_session = await self.runtime.restore_external_session(
             external_id=writer_session_id,
-            profile_id="writer-session",
+            profile_id="",
             cwd=workspace,
         )
+        # 让 _emit 能拿到非空 session_id（cost_update 不再丢失）
+        self.ctx.session = writer_session
         self.ctx.task_id = task_id
         self.ctx.work_item_id = work_item_id
         self.ctx.current_text = ""
@@ -76,3 +91,5 @@ class ReviewerAgent(Agent):
                 await self._emit(ev)
         finally:
             self.ctx.is_streaming = False
+            # 借来的 session 归还给 runtime / writer；reviewer 不持有
+            self.ctx.session = None

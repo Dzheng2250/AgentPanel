@@ -38,6 +38,13 @@ class AgentProvider(Protocol):
 
     async def close_session(self, session: ProviderSessionRef) -> None: ...
 
+    async def list_sessions(
+        self,
+        *,
+        task_id: str | None = None,
+        profile_id: str | None = None,
+    ) -> list[ProviderSessionRef]: ...
+
 
 @dataclass(frozen=True)
 class ProviderDescriptor:

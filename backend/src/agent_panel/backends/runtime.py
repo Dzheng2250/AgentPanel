@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import uuid
 from collections.abc import AsyncIterator
 
 from sqlalchemy import select
@@ -17,6 +16,7 @@ from agent_panel.backends.types import (
     TurnRequest,
 )
 from agent_panel.db.models import AgentSession
+from agent_panel.db.repo import AgentRepo
 from agent_panel.db.session import SessionLocal
 
 
@@ -50,20 +50,43 @@ class AgentRuntimeService:
                 )
             ).scalar_one_or_none()
 
-        if row is not None:
-            metadata = json.loads(row.metadata_json or "{}")
-            ref = ProviderSessionRef(
-                provider=self.provider.name,
-                external_id=row.session_id,
-                profile_id=request.profile_id,
-                cwd=row.cwd,
-                metadata=metadata,
-            )
-            return await self.provider.restore_session(ref), True
+            if row is not None:
+                metadata = json.loads(row.metadata_json or "{}")
+                ref = ProviderSessionRef(
+                    provider=self.provider.name,
+                    external_id=row.session_id,
+                    profile_id=request.profile_id,
+                    cwd=row.cwd,
+                    metadata=metadata,
+                )
+                # restore_session may itself hit the provider (cache warmup);
+                # do it inside the same session context so any error short-circuits cleanly.
+                return await self.provider.restore_session(ref), True
 
-        ref = await self.provider.create_session(request)
-        await self._persist_session(ref, task_id=request.task_id)
-        return ref, False
+            # Bootstrap path: provider creates the live session, then we persist
+            # the row in the same DB transaction. If the commit fails we must
+            # roll back the provider session to avoid an orphaned Claude session.
+            ref = await self.provider.create_session(request)
+            try:
+                await AgentRepo(session).upsert_session(
+                    agent_profile_id=request.profile_id,
+                    session_id=ref.external_id,
+                    cwd=ref.cwd,
+                    task_id=request.task_id,
+                    metadata={"provider": ref.provider, **ref.metadata},
+                )
+                await session.commit()
+            except Exception:
+                # DB write failed after SDK has minted a session — try to close it
+                # so we don't leak a live Claude process with no AgentSession row.
+                log = __import__("logging").getLogger(__name__)
+                log.exception(
+                    f"persist session {ref.external_id[:8]}... failed; closing provider session"
+                )
+                with __import__("contextlib").suppress(Exception):
+                    await self.provider.close_session(ref)
+                raise
+            return ref, False
 
     async def restore_external_session(
         self,
@@ -79,6 +102,32 @@ class AgentRuntimeService:
             cwd=cwd,
         )
         return await self.provider.restore_session(ref)
+
+    async def list_sessions(self, *, task_id: str | None = None, profile_id: str | None = None):
+        """列出活跃 sessions（供 UI / 调试使用）。
+
+        - 不读 ~/.claude/ 任何文件（避免触碰 SDK 本地状态）
+        - 仅读我们自己的 agent_sessions 表
+        - 默认过滤 is_active=True
+        """
+        async with SessionLocal() as session:
+            stmt = select(AgentSession).where(AgentSession.is_active.is_(True))
+            if task_id:
+                stmt = stmt.where(AgentSession.task_id == task_id)
+            if profile_id:
+                stmt = stmt.where(AgentSession.agent_profile_id == profile_id)
+            stmt = stmt.order_by(AgentSession.created_at.desc())
+            rows = (await session.execute(stmt)).scalars().all()
+        return [
+            ProviderSessionRef(
+                provider=(json.loads(r.metadata_json or "{}").get("provider") or self.provider.name),
+                external_id=r.session_id,
+                profile_id=r.agent_profile_id,
+                cwd=r.cwd,
+                metadata=json.loads(r.metadata_json or "{}"),
+            )
+            for r in rows
+        ]
 
     def run_turn(
         self,
@@ -112,33 +161,3 @@ class AgentRuntimeService:
 
     async def close_session(self, session: ProviderSessionRef) -> None:
         await self.provider.close_session(session)
-
-    async def _persist_session(self, ref: ProviderSessionRef, *, task_id: str) -> None:
-        metadata = {"provider": ref.provider, **ref.metadata}
-        async with SessionLocal() as session:
-            existing = (
-                await session.execute(
-                    select(AgentSession).where(AgentSession.session_id == ref.external_id)
-                )
-            ).scalar_one_or_none()
-            if existing is None:
-                session.add(
-                    AgentSession(
-                        id=str(uuid.uuid4()),
-                        agent_profile_id=ref.profile_id,
-                        session_id=ref.external_id,
-                        cwd=ref.cwd,
-                        task_id=task_id,
-                        is_active=True,
-                        is_streaming=False,
-                        metadata_json=json.dumps(metadata),
-                    )
-                )
-                await session.commit()
-            elif existing.task_id != task_id:
-                # Existing row from a previous task; rebind to the new task.
-                # Guards against races where the same Claude session_id is
-                # somehow issued twice.
-                existing.task_id = task_id
-                existing.is_active = True
-                await session.commit()
