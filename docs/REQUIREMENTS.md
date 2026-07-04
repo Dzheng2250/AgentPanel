@@ -35,62 +35,93 @@
 
 ## 2. 我们拥有 A — Session 管理契约
 
+> **基线（v0.3.3+）**：session 绑 **task** 而非 (profile, cwd)。删 task = 把
+> `agent_sessions.is_active` 翻成 `False`（归档），**绝不**碰 Claude 的 jsonl 文件
+> （那不是我们能管的事）。
+
 ### 2.1 不变量
 
 | 性质 | 保证方 | 验证方式 |
 |---|---|---|
-| `(role, cwd)` 唯一对应一个 `session_id` | `AgentSession` 主键约束 + `_find_existing_session` SQL | 重启 backend 后 agent 仍能续 |
-| `session_id` 跨进程持久化 | DB-first（`agent_sessions` 表） | DB 删了 → CLI bootstrap 一个新的（合理） |
+| `(profile_id, task_id)` 唯一对应一个活跃 `session_id` | `AgentRuntimeService.open_session` 查 `(profile_id, task_id, is_active=TRUE)` | 跨 task 同 cwd → 不同 session；删 task 后同 cwd 新 task → 新 session |
+| `session_id` 跨进程持久化 | DB-first（`agent_sessions` 表 + `session_id UNIQUE`） | DB 删了 → CLI bootstrap 一个新的（合理） |
 | `wake_with()` 永远用 `self.ctx.session`，从不另开 | `Agent.wake_with` 直接读 `ctx.session`，不重新 select | 不会因重复 wake 而分裂 session |
-| CLI bootstrap → SDK resume 原子切换 | `ClaudeCodeBackend.start_session` 里 `if not resume_sid: bootstrap` | bootstrap 失败则不写 DB（fail-open 由 CLI returncode 触发 log） |
+| 删 task = 软归档（`is_active=False`），不真删 Claude 的 session | task DELETE handler 第一步 `UPDATE ... SET is_active=False`，从不调用 CLI/proc 杀 session | jsonl 文件保留在 `~/.claude/projects/`；我们无视它 |
+
+> **例外（legacy）**：无 `task_id` 的 system-level 调用（如 coordinator bootstrap
+> 在 backend 启动时）走 `(profile_id, cwd)` fallback。运行时使用 task 的入口
+> 都必须传 `task_id`。
 
 ### 2.2 数据契约
 
 ```
 agent_sessions (
-    agent_profile_id  TEXT,   -- role，例 'architect', 'assistant'
-    cwd               TEXT,   -- workspace 绝对路径
-    session_id        TEXT,   -- Claude UUID
-    created_at        TEXT,
-    PRIMARY KEY (agent_profile_id, cwd)
+    id                  TEXT,   -- 主键 UUID
+    agent_profile_id    TEXT,   -- role, FK -> agent_profiles.id
+    task_id             TEXT,   -- FK -> tasks.id (nullable, ondelete=SET NULL)
+    cwd                 TEXT,   -- workspace 绝对路径
+    session_id          TEXT,   -- Claude UUID, UNIQUE
+    is_active           BOOL,   -- TRUE = 活跃（参与 lookup），FALSE = 归档
+    is_streaming        BOOL,
+    last_active_at      TEXT,
+    total_cost_usd      REAL,
+    total_input_tokens  INTEGER,
+    total_output_tokens INTEGER,
+    created_at          TEXT,
+    metadata_json       TEXT,
+    UNIQUE (session_id)
 )
 ```
 
-主键 = `(agent_profile_id, cwd)`。一行 = 一个长生命周期 Claude session。
+- **逻辑 key** = `(agent_profile_id, task_id, is_active=TRUE)`——一个 task 一个活跃 session
+- **物理 PK** = `id UUID`（SQLAlchemy/SQLite 习惯；UNIQUE 保证 session_id 唯一）
+- **archived 行**（`is_active=False`）保留供审计 / `last_active_at` 时间戳，绝不被 lookup 用到
 
-### 2.3 启动序列（Agent.start → backend.start_session）
+### 2.3 启动序列（Agent.start → AgentRuntimeService.open_session）
 
 ```
-Agent.start(cwd=...)
+Agent.start(cwd=..., task_id=...)
   ↓
-_find_existing_session(cwd)  ──SELECT─▶  DB 返回 session_id 或 None
+runtime.open_session(SessionCreateRequest(profile_id, cwd, task_id, ...))
   ↓
-backend.start_session(
-    profile_id, cwd,
-    options (含 system_prompt),
-    resume_session_id=上面查到的  ← 关键
-)
+  SELECT * FROM agent_sessions
+   WHERE agent_profile_id = ?
+     AND task_id = ?
+     AND is_active = TRUE
+   ORDER BY created_at DESC LIMIT 1
   ↓
-ClaudeCodeBackend:
-    if resume_session_id:
-        return SessionHandle(native_handle=resume_session_id, ...)
-    else:
-        new_sid = uuid4()
-        subprocess.run(['claude', '--session-id', new_sid, '--bare',
-                         '--system-prompt', ..., '--add-dir', cwd,
-                         '--print', 'hi'])
-        await _persist_session(profile_id, cwd, new_sid)
-        return SessionHandle(native_handle=new_sid, ...)
+  hit → restore_session(session_id=row.session_id) → returned_provider_ref, resumed=True
+  miss → provider.create_session(...) → INSERT new agent_sessions row with is_active=TRUE
 ```
 
-**Step `_persist_session` 必须成功**——否则下次重启会再 bootstrap 一次，把 session 飘走。
+两条**绝不**做的事：
+- 不在 `_persist_session` 之外写 `agent_sessions` 行
+- 不删 Claude 的 jsonl 文件——那是 Claude Code CLI 的事
 
-### 2.4 不需要做的（避免做错）
+### 2.4 任务删除的副作用（API: DELETE /api/tasks/{id}）
+
+```
+1. UPDATE agent_sessions
+     SET is_active = FALSE, last_active_at = NOW()
+   WHERE task_id = ? AND is_active = TRUE
+   —— 把这些行标记为归档，但保留 task_id（任务删除后 ondelete=SET NULL 才会清）
+2. DELETE FROM tasks WHERE id = ?
+   —— cascade 删 messages / work_items / decisions 等
+```
+
+效果：
+- 同 (profile, cwd) 再开新 task → `open_session()` 查不到旧行（`is_active=FALSE`），CLI bootstrap 一个新 session
+- Claude 的 jsonl 文件原封不动留在 `~/.claude/projects/<hash>/<old-sid>.jsonl`——我们看不到也看不到
+- 归档行的 `task_id` 在 DELETE 任务时还是有的；想要彻底清洗就让 `ondelete=SET NULL` 触发 NULL 化（当前 schema 的默认行为）
+
+### 2.5 不需要做的（避免做错）
 
 - ❌ 不读 `~/.claude/projects/<hash>/<sid>.jsonl`
+- ❌ **不删 Claude 的 session**——只用 DB flag 归档
 - ❌ 不维护"session 失效"列表（CLI 自己处理）
 - ❌ 不实现 token 限额器（SDK 给我们 cost，照单转发即可）
-- ❌ 不写 session 轮换 / 归档逻辑
+- ❌ 不写 session 轮换 / 真删逻辑
+- ❌ 不跨 task 共享 session——每个 task 一个干净上下文
 
 ---
 

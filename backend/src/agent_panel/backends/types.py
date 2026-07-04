@@ -47,6 +47,11 @@ class SessionCreateRequest:
     system_instruction_mode: SystemInstructionMode = "append_default"
     permission_policy: PermissionPolicy = field(default_factory=PermissionPolicy)
     provider_options: dict[str, Any] = field(default_factory=dict)
+    # Task that owns this session. Per docs/REQUIREMENTS.md §2.1: session key
+    # is (profile_id, task_id); task delete just flips our `is_active` flag and
+    # never touches Claude's jsonl files. An empty/None value falls back to
+    # legacy (profile_id, cwd) lookup for system-level (no-task) callers.
+    task_id: str | None = None
 
 
 @dataclass(frozen=True)

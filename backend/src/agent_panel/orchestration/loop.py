@@ -49,13 +49,14 @@ class OrchestrationLoop:
         """新任务：为该 task 的所有 role 启动 CLI session（cwd=task.workspace_path）。
 
         关键设计：
-        - 每个 (role, workspace) 在 Claude UI 里有独立 session（jsonl 在
+        - 每个 (role, task) 在 Claude UI 里有独立 session（jsonl 在
           ~/.claude/projects/<workspace-hash>/<sid>.jsonl）
-        - task 创建时主动 bootstrap 该 group 的所有 role，让 jsonl 出现在
-          task.workspace_path 下 → 用户在 task.workspace_path 目录里
-          `claude` /resume 能看见
-        - 走 agent.start(cwd=task.workspace_path)：会查 (profile, cwd) 有无
-          session，有就 resume，没有就 CLI bootstrap 一个新的
+        - task 创建时主动 bootstrap 该 group 的所有 role；新 task → 新 session，
+          即使与已删 task 同 cwd 也会重新 CLI bootstrap
+        - 走 agent.start(cwd=task.workspace_path, task_id=task.id)：
+          按 (profile, task) 查 DB，有就 resume，没有就 CLI bootstrap 一个新的
+        - 删除 task 只在 DB 把 agent_sessions.is_active 置 False，
+          Claude 的 jsonl 文件原封不动留在 ~/.claude —— 那是 Claude Code 的事
         """
         async with SessionLocal() as s:
             task = await TaskRepo(s).get(task_id)
@@ -71,15 +72,23 @@ class OrchestrationLoop:
         for profile in agent_profiles:
             try:
                 agent = await self.agents.get_or_create_agent(profile.id)
-                # 如果 agent 已有 session 且 cwd 不是当前 task 的，跳过 — 让 _wake_agent 处理
-                if agent.ctx.session and agent.ctx.session.cwd == task.workspace_path:
+                # 如果 agent 已有 session 且绑定的 task_id == 当前 task，跳过 — 让 _wake_agent 处理
+                # （key 是 (profile, task)，不是 (profile, cwd)）
+                existing_task_id = getattr(agent.ctx, "task_id", None)
+                if (
+                    agent.ctx.session
+                    and agent.ctx.session.cwd == task.workspace_path
+                    and existing_task_id == task_id
+                ):
                     started.append(profile.id)
                     continue
-                await agent.start(cwd=task.workspace_path)
+                # 切到新 task 的 session；可能复用旧（如果同 task）也可能新建
+                await agent.start(cwd=task.workspace_path, task_id=task_id)
+                agent.ctx.task_id = task_id  # 标记当前 session 是给哪个 task 用的
                 started.append(profile.id)
                 log.info(
                     f"start_new_task: {profile.id} session="
-                    f"{agent.ctx.session.session_id[:8]}... @ {task.workspace_path}"
+                    f"{agent.ctx.session.external_id[:8]}... @ {task.workspace_path} task={task_id[:8]}"
                 )
             except Exception as e:
                 log.warning(f"start_new_task: failed to start {profile.id}: {e}")

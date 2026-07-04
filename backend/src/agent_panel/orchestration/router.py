@@ -237,8 +237,13 @@ class MessageRouter:
                         f"msg.task_id={msg.task_id} not found or has no workspace"
                     )
                     return
-                log.info(f"starting agent [{agent.profile.id}] at cwd={cwd}")
-                await agent.start(cwd=cwd)
+                log.info(
+                    f"starting agent [{agent.profile.id}] at cwd={cwd} "
+                    f"task={msg.task_id[:8] if msg.task_id else '(none)'}"
+                )
+                # task_id 决定 session 范围：每 task 一个新 session
+                await agent.start(cwd=cwd, task_id=msg.task_id)
+                agent.ctx.task_id = msg.task_id
 
             # 2. 把消息原文塞进 agent 的 wake prompt
             from agent_panel.prompts.loader import SnapshotContext

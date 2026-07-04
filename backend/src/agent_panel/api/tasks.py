@@ -186,9 +186,28 @@ async def abort_task(task_id: str, session: AsyncSession = Depends(get_session))
 
 @router.delete("/{task_id}", status_code=204)
 async def delete_task(task_id: str, session: AsyncSession = Depends(get_session)):
-    from sqlalchemy import delete
+    from sqlalchemy import delete, update
 
-    from agent_panel.db.models import Task
+    from agent_panel.db.models import AgentSession, Task, _utcnow
 
+    # 1. Archive this task's agent sessions BEFORE deleting the Task row.
+    #    Why archive first: AgentSession.task_id is FK with ondelete=SET NULL —
+    #    once Task is gone, we lose the (task_id, is_active) link. By flipping
+    #    is_active=False first, the row is preserved (with task_id still set)
+    #    as audit history, and open_session() will skip it via the
+    #    `is_active IS TRUE` filter.
+    #    We **never** touch Claude's jsonl files (out of scope — that's
+    #    Claude Code CLI's domain). See docs/REQUIREMENTS.md §1.2.
+    now = _utcnow()
+    await session.execute(
+        update(AgentSession)
+        .where(
+            AgentSession.task_id == task_id,
+            AgentSession.is_active.is_(True),
+        )
+        .values(is_active=False, last_active_at=now)
+    )
+
+    # 2. Delete the Task row. Cascade clears messages / work_items / etc.
     await session.execute(delete(Task).where(Task.id == task_id))
     await session.commit()

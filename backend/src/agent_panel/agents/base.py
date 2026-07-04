@@ -70,8 +70,14 @@ class Agent:
         """注入 repo 工厂。"""
         self._repo_getter = getter
 
-    async def start(self, *, cwd: str) -> None:
-        """Open or restore this profile's provider session."""
+    async def start(self, *, cwd: str, task_id: str | None = None) -> None:
+        """Open or restore this profile's provider session.
+
+        Per docs/REQUIREMENTS.md §2.1: session key = (profile_id, task_id).
+        Passing task_id scopes this session to one task; two tasks in the same
+        cwd get two separate sessions. Omitting task_id falls back to the
+        legacy (profile_id, cwd) lookup for system-level callers.
+        """
         import json
         from pathlib import Path
 
@@ -92,6 +98,7 @@ class Agent:
             SessionCreateRequest(
                 profile_id=self.profile.id,
                 cwd=cwd,
+                task_id=task_id,
                 system_instruction=bootstrap,
                 permission_policy=PermissionPolicy(),
                 provider_options=provider_options,
@@ -99,7 +106,8 @@ class Agent:
         )
         log.info(
             f"agent [{self.profile.id}] started, session={self.ctx.session.external_id[:8]}... "
-            f"({'resumed' if resumed else 'bootstrapped'})"
+            f"({'resumed' if resumed else 'bootstrapped'}) "
+            f"task={task_id or '(none)'}"
         )
 
     async def shutdown(self) -> None:
