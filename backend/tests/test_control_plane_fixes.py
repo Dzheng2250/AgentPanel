@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -357,6 +359,98 @@ async def test_protocol_repair_prompt_contains_exact_object_shape(session_factor
     assert '"forwarded_content":' in prompt
     assert '"in_reply_to_message_id": "message-exact"' in prompt
     assert "do not use empty strings" in prompt.lower()
+    # v1.4.x: complete_task is the documented escape hatch when no legal
+    # target exists. The repair prompt must show it so a stuck coordinator
+    # has a concrete shape to copy instead of submitting null again.
+    assert '"action": "complete_task"' in prompt
+    assert "Forward:" in prompt
+    assert "Complete_task:" in prompt
+
+
+@pytest.mark.asyncio
+async def test_coordinator_proposal_repair_objective_contains_examples(
+    session_factory,
+) -> None:
+    """The Path-A repair wake objective (created in service.py when prior_invalid==0)
+    must include both forward and complete_task JSON templates so the coordinator
+    has a concrete shape to copy. Without this, coordinator on a same-session
+    repair wake keeps submitting null/"" because the original objective was
+    just "repair" with no example.
+
+    We drive the actual code path via submit_result with null proposal.
+    """
+    from sqlalchemy import select
+
+    from agent_panel.db.control_plane_models import (
+        A2AMessage,
+        ContextSnapshot,
+        SessionBinding,
+        WakeRequest,
+    )
+
+    service = ControlPlaneService(session_factory)
+    initial_request_id = await service.bootstrap_task("task-1")
+
+    # Lease the request so submit_result can consume it.
+    async with session_factory() as session, session.begin():
+        request = await session.get(WakeRequest, initial_request_id)
+        assert request is not None
+        request.status = "running"
+        binding = await session.get(SessionBinding, request.target_session_binding_id)
+        assert binding is not None
+        binding.status = "running"
+        binding.current_request_id = request.id
+
+    # Coordinator returns null proposal — triggers invalid path → repair wake.
+    payload = {
+        "state": "completed",
+        "summary": "Routing concluded for this turn.",
+        "outbound_message": "Outbound summary text.",
+        "routing_proposal": "",
+    }
+    result = await service.submit_result(
+        wake_request_id=initial_request_id,
+        payload=payload,
+    )
+    assert result["accepted"] is True
+
+    # Read the repair wake's snapshot objective and verify it carries JSON templates.
+    async with session_factory() as session:
+        repair_wake = (
+            (
+                await session.execute(
+                    select(WakeRequest).where(
+                        WakeRequest.task_id == "task-1",
+                        WakeRequest.id != initial_request_id,
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+        assert repair_wake is not None
+        snapshot = await session.get(ContextSnapshot, repair_wake.context_snapshot_id)
+        assert snapshot is not None
+        content = json.loads(snapshot.content_json)
+        objective = content.get("objective", "")
+        # A2AMessage id used for in_reply_to_message_id in the example.
+        a2a = await session.get(A2AMessage, repair_wake.route_message_id)
+        assert a2a is not None
+
+    assert "PROTOCOL REPAIR" in objective, (
+        "repair wake objective should declare its purpose explicitly"
+    )
+    assert "routing_proposal field was missing" in objective
+    assert '"action": "complete_task"' in objective, (
+        "complete_task escape hatch must be present in the repair example"
+    )
+    assert '"action": "forward"' in objective, (
+        "forward example must still be present for tasks with a legal target"
+    )
+    assert a2a.id in objective, (
+        "in_reply_to_message_id in the example must equal the actual inbound "
+        "message id (placeholder text is what got the old prompt stuck)"
+    )
 
 
 @pytest.mark.asyncio

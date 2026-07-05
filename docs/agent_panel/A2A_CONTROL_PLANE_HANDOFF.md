@@ -338,6 +338,70 @@ backend 的归一化只是**容错**，不解决行为问题。**真正的根治
 - 没改 `_create_run_and_request` 的 binding 创建路径（coordinator 仍走原路径）
 - 没改任何 prompt 模板或 Pydantic 模型
 
+### v1.4.0-a2a post-mortem（用户反馈：没修协调者死循环）
+
+新 task 4c9ed1f0 测试表明：**v1.4.0-a2a 不解决 coordinator 提交 null/空 routing_proposal 后的"修复 → 修复"循环**。这是另一个独立的问题面：
+
+- v1.4.0-a2a 改的层面 = "CP 状态表（`session_bindings`）的 roster 预填充"——这是事实锚/视图层；
+- 协调者死循环发生在 "submit_turn_result → decide_next → service.py:683 拦截 → 修复 wake / pause" 这条**决策链路**上，跟 binding 表无关。
+
+修复见下面 v1.4.1-a2a。再次致歉——v1.4.0-a2a 的 commit message 含糊地暗示了它修了"协调者卡死"，那是文字上的越界，留作反面教材。
+
+### v1.4.1-a2a — Coordinator repair wake 的 prompt directive
+
+**根因**（基于 task 4c9ed1f0 DB dump + 代码读）：
+
+1. Coordinator 提交 `routing_proposal: null`（或 `""`）时，[`service.py:683`](backend/src/agent_panel/control_plane/service.py#L683) 拦截：第一次无效 → 创建**新一条 coordinator wake**（action=`wake_coordinator`，reason=`proposal_repair`），目的是给 coordinator 一次同 session 内的修复机会。
+2. 这条 repair wake 走的是普通 `_build_prompt`，唯一与首轮不同的是 `objective` 字段：[旧文本是空泛的 `Repair the invalid routing proposal. Submit one valid proposal.`](backend/src/agent_panel/control_plane/service.py#L707)（v1.4.1 之前）。
+3. **没有 JSON 示例、没有 complete_task 退路、没有解释为什么 rejected**。模型在同一长生命周期 session 内，看到：
+   - System prompt（包含 "routing_proposal is OBJECT" + "complete_task" 的提示）
+   - 它自己的上一次 submit（被 MCP 返 `accepted=true`，所以它**以为**是被接受的）
+   - 新 objective 要求 "repair"
+   - 出于不确定性，模型要么再次提交 null/""，要么花长时间想怎么修。
+4. 第二次无效后 service.py:683 才会进入 `else: workflow.status="paused" + user_input_required`。在这之前模型已经在原 session 上空转 4+ 分钟（task 4c9ed1f0 wake #2 用时 ~4 分 22 秒后用户主动 abort）。
+
+**修复**（两处，只动 prompt，不动 schema / 不动 decide_next / 不动 service.py:683 拦截逻辑 / 不动 system_prompt）：
+
+- [`service.py:701-752`](backend/src/agent_panel/control_plane/service.py#L701-L752)：把 repair wake 的 `objective` 换成正式 directive，包含：
+  1. 显式声明 "PROTOCOL REPAIR — 之前的 submit 被 CP 拒绝，因为 routing_proposal 缺失/null/空串/非结构化对象"
+  2. 解释 "MCP 'accepted' 仅表示 call 落地；CP 才做校验"——消除模型以为"我之前已经被接受了"的认知偏差
+  3. 列 4 种合法 action（forward / ask_user / complete_task / pause_task）各自的必填字段
+  4. **两个**完整 JSON 示例：  
+     a. `complete_task`（带真实的 `in_reply_to_message_id` 注入）  
+     b. `forward`（带 `target_profile_id` 等 placeholder）
+- [`dispatcher.py:_protocol_repair_prompt` 的 coordinator 分支](backend/src/agent_panel/control_plane/dispatcher.py#L335-L400)：原本只演示 `action: forward`，现在**并列**演示 `forward` 和 `complete_task`（Path B 也会走到这里——即 Coordinator 第一次根本没调 submit_turn_result 时的修复 prompt）。
+
+**为什么不改 schema / 不改 decide_next**：
+
+- 设计硬约束是 "Coordinator 必出有效 routing_proposal；连续无效 → 暂停并询问用户"。这两个改动都在 prompt 层鼓励模型产出合法值，**不绕过**设计硬约束。
+- 如果改 schema 让 null 不可接受，模型可能改成提交 `""`（空串），经过 `_normalize_empty_payload` 仍归 None → 同一个 invalid 路径——schema 改动对此无助。
+- 如果改 decide_next 让 null+outbound_message 直接变成 reply-to-user，会**绕过** "Coordinator 必出有效 routing_proposal" 的硬约束——设计书 §5 明确反对。
+
+**测试**（[`tests/test_control_plane_fixes.py`](backend/tests/test_control_plane_fixes.py)）：
+
+- 扩展 `test_protocol_repair_prompt_contains_exact_object_shape`：增加对 `'"action": "complete_task"'` / `"Forward:"` / `"Complete_task:"` 的断言，确保以后回归不会把 complete_task 例子去掉。
+- 新增 `test_coordinator_proposal_repair_objective_contains_examples`：跑一遍真的 "Coordinator 提交空 proposal" 路径，读出 repair wake 的 snapshot objective，断言：
+  - objective 包含 `"PROTOCOL REPAIR"` 字样
+  - 包含 `"routing_proposal field was missing"` 的明确归因
+  - 同时包含 `'"action": "complete_task"'` 和 `'"action": "forward"'` 两个 JSON 模板
+  - **示例里的 `in_reply_to_message_id` 等于真实 a2a_message 的 id**（不再像旧 prompt 留 placeholder）
+- pytest：41 passed（38 → 41，新增 1 + 扩展 1）。
+
+**期望行为变化**：
+
+- Coordinator 在同 session 看到 directive prompt 后，绝大多数能立即产出有效 RoutingProposal（要么 `complete_task`，要么 `forward` 到合法 target）。
+- 极少数仍然出错 → 走 service.py:683 的"第二次无效 → pause + user_input_required"——这是设计内建出口，不会再让 coordinator 在原 session 空转数分钟。
+
+**未改**（明确保留）：
+
+- Coordinator schema 仍接受 `null` / 空串作为兼容入口（向后兼容 v1.1.1 的 F4 normalize）
+- `decide_next` 对 null proposal 的返回仍是 `ask_user + invalid_coordinator_proposal`
+- `service.py:683` 的 prior_invalid==1 → pause 触发逻辑（设计内建出口）
+- Coordinator session 长生命周期（v1.1 用户确认保留）
+- Dispatcher.PROTOCOL_LOOP_THRESHOLD=3（Path B 的硬暂停）
+
+**独立 lint 债（与本 commit 无关）**：`dispatcher.py:89` 的 SIM105 `try/except/pass → contextlib.suppress(TimeoutError)` 在 f41ed09 起就存在，留待独立 lint 清理。
+
 ## 12. 后续建议优先级
 
 1. 增加数据库 schema version 和 Alembic/等价 migration，消除启动时手写 ALTER。

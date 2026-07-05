@@ -337,7 +337,7 @@ class Dispatcher:
         envelope = json.loads(snapshot.content_json)
         inbound = envelope.get("inbound_message") or {}
         if profile_id == "coordinator":
-            example = {
+            forward_example = {
                 "state": "completed",
                 "summary": "Route this message to the selected active role.",
                 "routing_proposal": {
@@ -349,19 +349,44 @@ class Dispatcher:
                     "reason": "Why this target should handle the message.",
                 },
             }
+            complete_task_example = {
+                "state": "completed",
+                "summary": "Task concluded; no further dispatch needed this turn.",
+                "outbound_message": (
+                    "Routing concluded for this turn; awaiting the next user message."
+                ),
+                "routing_proposal": {
+                    "action": "complete_task",
+                    "in_reply_to_message_id": inbound.get("message_id"),
+                    "reason": "There is no legal target to dispatch to next this turn.",
+                },
+            }
+            examples_block = (
+                f"Forward:\n{json.dumps(forward_example, ensure_ascii=False, indent=2)}\n\n"
+                f"Complete_task:\n{json.dumps(complete_task_example, ensure_ascii=False, indent=2)}"
+            )
+            return (
+                "PROTOCOL REPAIR. Your prior submit_turn_result call was rejected because "
+                "routing_proposal was missing, null, an empty string, or not a structured "
+                "object. Do not send a natural-language response and do not use empty "
+                "strings, null, XML, or a JSON-encoded string for object fields. "
+                "Call submit_turn_result exactly ONCE with one of the following JSON shapes; "
+                "replace placeholder values while preserving the exact "
+                f"in_reply_to_message_id:\n{examples_block}"
+            )
         else:
             example = {
                 "state": "completed",
                 "summary": "What was completed in this wake request.",
                 "outbound_message": "The complete business response for the logical sender.",
             }
-        return (
-            "PROTOCOL REPAIR. Your prior submit_turn_result call was rejected. "
-            "Do not send a natural-language response and do not use empty strings, null, XML, "
-            "or a JSON-encoded string for object fields. Call submit_turn_result exactly once "
-            "using this JSON shape; replace placeholder values while preserving the exact "
-            f"in_reply_to_message_id:\n{json.dumps(example, ensure_ascii=False, indent=2)}"
-        )
+            return (
+                "PROTOCOL REPAIR. Your prior submit_turn_result call was rejected. "
+                "Do not send a natural-language response and do not use empty strings, null, XML, "
+                "or a JSON-encoded string for object fields. Call submit_turn_result exactly once "
+                "using this JSON shape; replace placeholder values while preserving the exact "
+                f"in_reply_to_message_id:\n{json.dumps(example, ensure_ascii=False, indent=2)}"
+            )
 
     async def _release_if_canceled(self, request_id: str, binding_id: str) -> bool:
         async with self.session_factory() as session, session.begin():

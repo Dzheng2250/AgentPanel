@@ -701,12 +701,71 @@ class ControlPlaneService:
             if prior_invalid == 0:
                 coordinator = await session.get(AgentProfile, "coordinator")
                 assert coordinator is not None
+                inbound_id = inbound.id
+                example_complete_task = json.dumps(
+                    {
+                        "state": "completed",
+                        "summary": "Task distributed; awaiting performers' outputs.",
+                        "outbound_message": (
+                            "Routing concluded for this turn; further dispatch waits for "
+                            "the next user message."
+                        ),
+                        "routing_proposal": {
+                            "action": "complete_task",
+                            "in_reply_to_message_id": inbound_id,
+                            "reason": (
+                                "All active group members are accounted for in subsequent "
+                                "delegations; this turn has no remaining dispatch."
+                            ),
+                        },
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                example_forward = json.dumps(
+                    {
+                        "state": "completed",
+                        "summary": "Hand the message to <target_profile_id> for this turn.",
+                        "routing_proposal": {
+                            "action": "forward",
+                            "target_profile_id": "<one of the active members>",
+                            "objective": "One concrete sentence: what this role should do.",
+                            "forwarded_content": "The complete content the target role will see.",
+                            "in_reply_to_message_id": inbound_id,
+                            "reason": "Why this target should handle the message.",
+                        },
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                objective = (
+                    "PROTOCOL REPAIR — prior submit_turn_result was rejected because the "
+                    "routing_proposal field was missing, null, an empty string, or otherwise "
+                    "not a structured object. The MCP server's 'accepted' response only "
+                    "confirms the call landed; the Control Plane validates the proposal "
+                    "AFTER the handler returns.\n\n"
+                    "You MUST call submit_turn_result exactly ONCE with a routing_proposal "
+                    "object. Pick the action that fits this turn:\n"
+                    "  - forward to a known active member (set target_profile_id + objective "
+                    "+ forwarded_content + in_reply_to_message_id + reason)\n"
+                    "  - ask_user when you genuinely need more input (set forwarded_content + "
+                    "in_reply_to_message_id + reason)\n"
+                    "  - complete_task when the task is done or there is no legal target to "
+                    "dispatch to next (set in_reply_to_message_id + reason; forwarded_content "
+                    "optional)\n"
+                    "  - pause_task when the workflow should hold for external reasons\n\n"
+                    "Replace every placeholder with the correct value; the placeholder "
+                    "in_reply_to_message_id below equals the literal inbound message id of "
+                    "this wake.\n\n"
+                    f"Example — complete_task:\n```json\n{example_complete_task}\n```\n\n"
+                    f"Example — forward:\n```json\n{example_forward}\n```"
+                )
                 await self._create_run_and_request(
                     session,
                     task=task,
                     workflow=workflow,
                     profile=coordinator,
-                    objective="Repair the invalid routing proposal. Submit one valid proposal.",
+                    objective=objective,
                     action="wake_coordinator",
                     reason_code="proposal_repair",
                     reference_agent_run_id=source_run.id,
