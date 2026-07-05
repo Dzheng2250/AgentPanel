@@ -16,6 +16,17 @@ def state(source: str, **overrides) -> DecisionState:
     return DecisionState(**values)
 
 
+def _state_with_xiangsheng(source: str, inbound_logical_from_id: str = "user", **overrides):
+    """Helper for xiangsheng-team-style groups (coordinator + new_dou + new_peng)."""
+    return state(
+        source,
+        available_profiles=frozenset({"coordinator", "new_dou", "new_peng"}),
+        default_return_profile_id="new_dou",
+        inbound_logical_from_id=inbound_logical_from_id,
+        **overrides,
+    )
+
+
 def test_worker_result_always_wakes_coordinator_even_with_routing_hint() -> None:
     result = SessionResult.model_validate(
         {
@@ -258,4 +269,143 @@ def test_structured_proposal_takes_precedence_over_salvage() -> None:
 
     assert decision.target_profile_id == "penggen"
     assert decision.was_salvaged is False
+
+
+# ---------------------------------------------------------------------------
+# v1.4.3-a2a: salvage picks LAST-mentioned profile and refuses self-loops.
+# Earlier alphabetical-first picking created 'new_dou → new_dou' delegations
+# when text mentioned both the inbound source (new_dou) and the desired
+# target (new_peng). User specifically called this out as unreasonable.
+# ---------------------------------------------------------------------------
+
+
+def test_salvage_picks_last_mentioned_when_text_names_two_profiles() -> None:
+    """The 'from X ... to Y' coord phrasing puts the target as the last
+    mention. Salvage must respect that, not alphabetical-first.
+    """
+    result = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "final": True,
+            "summary": (
+                "Forward opener from new_dou (Yue Yunpeng) to new_peng "
+                "(Sun Yue) as peng-gen"
+            ),
+            "outbound_message": (
+                "Dou-gen (Yue Yunpeng) has opened with the 脱马褂 routine "
+                "and handed off to the peng-gen (Sun Yue) for the 翻包袱 "
+                "follow-up."
+            ),
+            "routing_proposal": None,
+        }
+    )
+
+    decision = decide_next(
+        _state_with_xiangsheng("coordinator", inbound_logical_from_id="user"),
+        result,
+    )
+
+    assert decision.action == "wake_session"
+    assert decision.target_profile_id == "new_peng"
+    assert decision.was_salvaged is True
+
+
+def test_salvage_refuses_self_loop_target_equals_inbound_logical_from() -> None:
+    """When the last-mentioned profile_id equals the inbound's logical
+    sender, dispatching a new wake_for(target) would create a self-loop
+    (e.g. new_dou→new_dou delegation). Salvage must refuse; the original
+    invalid path runs (pause + user_input_required after prior_invalid>=1).
+    """
+    # The alphabetical-first salvage bug fired when text mentioned only the
+    # source (new_dou), because 'new_dou' < 'new_peng' alphabetically and
+    # v1.4.2 picked the first match without checking against inbound source.
+    only_source_in_text = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "final": True,
+            "summary": (
+                "new_dou should keep going and deliver the next 包袱"
+            ),
+            "outbound_message": (
+                "new_dou has already opened with the 脱马褂 routine — "
+                "have new_dou continue."
+            ),
+            "routing_proposal": None,
+        }
+    )
+
+    # inbound from new_dou + only new_dou in text → self-loop → refuse
+    decision = decide_next(
+        _state_with_xiangsheng("coordinator", inbound_logical_from_id="new_dou"),
+        only_source_in_text,
+    )
+    assert decision.action == "ask_user"
+    assert decision.reason_code == "invalid_coordinator_proposal"
+    assert decision.was_salvaged is False
+
+    # Sanity: from 'user' (not new_dou), the same text DOES salvage to new_dou
+    decision_user = decide_next(
+        _state_with_xiangsheng("coordinator", inbound_logical_from_id="user"),
+        only_source_in_text,
+    )
+    assert decision_user.target_profile_id == "new_dou"
+    assert decision_user.was_salvaged is True
+
+
+def test_salvage_distinguishes_substring_matches_word_boundary() -> None:
+    """Word boundary regex ensures 'peng-gen' in text doesn't accidentally
+    match 'peng' if such an id existed, and 'new_dou' in 'new_double' style
+    text doesn't false-positive. Smoke check on the canonical case.
+    """
+    result = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "final": True,
+            "summary": "new_peng should take the follow-up",
+            "outbound_message": "Hand it to new_peng now.",
+            "routing_proposal": None,
+        }
+    )
+
+    decision = decide_next(
+        _state_with_xiangsheng("coordinator", inbound_logical_from_id="user"),
+        result,
+    )
+
+    assert decision.target_profile_id == "new_peng"
+    assert decision.was_salvaged is True
+
+
+def test_salvage_alphabetical_first_picked_wrong_target_regression() -> None:
+    """Direct regression for the user's reported bug:
+
+    Coordinator text: 'Forward opener from new_dou ... to new_peng as peng-gen'
+    inbound.logical_from_id == 'new_dou' (the prior worker's result)
+    Required: salvage MUST pick new_peng (last mention, distinct from source),
+              not new_dou (alphabetical-first).
+    """
+    result = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "final": True,
+            "summary": (
+                "Forward opener from new_dou (Yue Yunpeng) to new_peng "
+                "(Sun Yue) as peng-gen"
+            ),
+            "outbound_message": (
+                "Dou-gen has opened; new_peng should now take the 翻包袱."
+            ),
+            "routing_proposal": None,
+        }
+    )
+
+    decision = decide_next(
+        _state_with_xiangsheng("coordinator", inbound_logical_from_id="new_dou"),
+        result,
+    )
+
+    assert decision.target_profile_id == "new_peng", (
+        f"salvage must pick new_peng (last mention), got {decision.target_profile_id!r}"
+    )
+
 

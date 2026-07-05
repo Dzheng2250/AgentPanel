@@ -659,6 +659,7 @@ class ControlPlaneService:
                 default_return_profile_id=inbound.return_to_profile_id,
                 has_open_requests=bool(open_count),
                 has_input_required_runs=bool(input_count),
+                inbound_logical_from_id=inbound.logical_from_id,
             ),
             result,
         )

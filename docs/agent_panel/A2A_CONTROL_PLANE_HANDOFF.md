@@ -499,6 +499,86 @@ schema + salvage 一起提供的真实链路：
 
 **独立 lint 债**：仍是 `dispatcher.py:89` 的 SIM105，不属于本 commit。
 
+### v1.4.3-a2a — salvage 自循环 bug 修复（coord → new_dou → new_dou 委托）
+
+**用户截图证据（2026-07-05 task 4c9ed1f0 conversation `90123c0e-…45b1`）**：
+
+对话链：
+
+```
+1. user_request     · user → coordinator        [用户说"重新开始表演"]
+2. delegation       · user → new_dou            [coord 转发给 dou-gen 开场]      ← 17:07:13 salvage ✅
+3. result           · new_dou → coordinator      [new_dou 完成开场]
+4. delegation       · new_dou → new_dou  ← BUG  [coord 想转给 peng-gen，17:07:40 salvage 误抓 new_dou]
+5. result           · new_dou → coordinator      [new_dou 收到"自己发给自己"的消息，再次回应]
+6. delegation       · new_dou → new_peng        [17:08:07 salvage 终于抓到 new_peng]
+7. result           · new_peng → coordinator
+```
+
+UI 上看到第 4 条"new_dou → new_dou 委托"是不合理的——coord 显然不应该把 dou-gen 的开场再传回给 dou-gen 自己念一遍。
+
+**根因（v1.4.2-a2a 引入）**：
+
+`domain.py:_salvage_routing_proposal_from_text` v1.4.2 版本：
+
+```python
+for profile_id in sorted(state.available_profiles):       # 字母序
+    if profile_id in (state.coordinator_profile_id, "user"):
+        continue
+    if profile_id.lower() in text_lower:
+        return RoutingProposal(action="forward", target_profile_id=profile_id, ...)
+    # return 第一个匹配
+```
+
+两次触发截图上的 self-loop：
+1. coord 想表达 "from new_dou ... to new_peng"，text 同时提到两个 profile，salvage 字母序取 new_dou（在 new_peng 前面）
+2. CP 创建 wake_for(new_dou) 时 `logical_from = inbound.logical_from_id = "new_dou"`（前一轮 worker→coord 那条留下的），`logical_to = profile.id = "new_dou"`，`return_to_profile_id = logical_from = "new_dou"`——conversation view 里凭空造出"new_dou 给 new_dou 派活"
+
+**修复**：
+
+[backend/src/agent_panel/control_plane/domain.py:140-203](backend/src/agent_panel/control_plane/domain.py#L140-L203):
+
+`_salvage_routing_proposal_from_text` 改两个动作：
+
+1. **Last-mentioned 取代 alphabetical-first**：用 `re.finditer(pattern, text_lower)`（带 word-boundary `\b`）找每个候选 `profile_id` 的最后一次出现位置，按 end position 排序取最靠后的那一个。`"from new_dou ... to new_peng"` 自然命中 new_peng，符合 coord 真实意图。
+
+2. **Self-loop guard**：`DecisionState` 新增 `inbound_logical_from_id: str | None`，salvage 选出的 target 如果等于它（"new_dou 给 new_dou 派活"），返回 None——让原本的 null proposal 落回 `ask_user + invalid_coordinator_proposal`（→ service.py:683 拦截：首次失败修复 wake；再次失败 pause + user_input_required）。
+
+[backend/src/agent_panel/control_plane/service.py:652-664](backend/src/agent_panel/control_plane/service.py#L652-L664):
+
+`_apply_next_decision` 把 `inbound.logical_from_id` 透传给 `DecisionState`。
+
+**为什么不做"多 profile 提及则拒绝 salvage"**：
+
+那会更严格，但 coord 在 "from X to Y" 模式下经常两人同时提——拒了等于又退回到 v1.4.2 之前的 stuck 形态。last-mentioned + self-loop guard 把最常见模式（"X … Y"）一次性命中、把不对的 self-loop 拒掉，比单纯"多 profile 就拒"好得多。
+
+**测试**（`backend/tests/test_control_plane_domain.py`，+4 条）：
+
+- `test_salvage_picks_last_mentioned_when_text_names_two_profiles`：text "from new_dou ... to new_peng" → target=`new_peng`，`was_salvaged=True`
+- `test_salvage_refuses_self_loop_target_equals_inbound_logical_from`：text 只提到 inbound source（同 profile）→ salvage 拒收 → `ask_user + invalid_coordinator_proposal`；同 text 配 `inbound_logical_from_id="user"` → 正常 salvages
+- `test_salvage_distinguishes_substring_matches_word_boundary`：smoke 检查 word-boundary 不会误匹配
+- `test_salvage_alphabetical_first_picked_wrong_target_regression`：直接回放用户截图场景 + `inbound_logical_from_id="new_dou"` → 严格要求 `target == "new_peng"`
+
+pytest: 50 passed（46 → 50，新增 +4）。ruff: 本 commit 改动部分 clean。
+
+**真实场景验证**：
+
+以 task 4c9ed1f0 conversation `90123c0e…` 的 17:07:40 那次 coord submit 为例，coord 的 text 是 "Forward opener from new_dou (Yue Yunpeng) to new_peng (Sun Yue) as peng-gen"，`inbound.logical_from_id="new_dou"`：
+
+- v1.4.2 行为：字母序命中 `new_dou`（在 new_peng 前面）→ salvage 到 new_dou → wake_for(new_dou) + `logical_from`/`logical_to`/`return_to` 都是 new_dou —— self-loop（用户截图）
+- v1.4.3 行为：regex word-boundary 找末次位置 → new_peng 出现最晚 → 若 new_peng != new_dou（inbound_logical_from_id）则 salvage → 正常 wake_for(new_peng)，链 `user→coord→new_dou→coord→new_peng` 与 design 一致
+
+**这次还顺带验证了一个长期疑点**：UI 之前显示的"new_dou→new_dou 委托"是因为后端真造了这条消息，**不是** UI 单纯抽文本渲染出来的假象。这次后端修对了，UI 那条显示应该也跟着自动消失。
+
+**未改**（与 v1.4.2-a2a 互补）：
+
+- `anyOf: [RoutingProposal obj, ""]` schema 收紧不变——null 仍拒收
+- service.py:683 prior_invalid 计数不变——salvage 拒收时仍按 invalid → repair / pause
+- `_protocol_repair_prompt` 完整 forward + complete_task 示例不变——coord 真不会构造 proposal 时仍走 Path B 修复路径
+- Coordinator 长生命周期 / 单 Coordinator / 单路串行 / session_bindings 是路由权威——不动
+
+**独立 lint 债**：仍是 `dispatcher.py:89` 的 SIM105，留独立清理。
+
 ## 12. 后续建议优先级
 
 1. 增加数据库 schema version 和 Alembic/等价 migration，消除启动时手写 ALTER。

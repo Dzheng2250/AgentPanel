@@ -123,6 +123,14 @@ class DecisionState(BaseModel):
     default_return_profile_id: str | None = None
     has_open_requests: bool = False
     has_input_required_runs: bool = False
+    inbound_logical_from_id: str | None = Field(
+        default=None,
+        description=(
+            "Logical sender of the inbound message (typically the role whose "
+            "result prompted this Coordinator turn, or 'user' for first turn). "
+            "Used by salvage to refuse self-loops like new_dou→new_dou."
+        ),
+    )
 
 
 class Decision(BaseModel):
@@ -154,16 +162,21 @@ def _salvage_routing_proposal_from_text(
     RoutingProposal but the natural-language fields name an available group
     member.
 
-    The design says ``routing_proposal`` is required and must be a structured
-    object — but the model in practice writes its routing intent into
-    ``summary`` / ``outbound_message`` (e.g. ``summary="forward opener to new_dou (Yue Yunpeng)"``)
-    while leaving ``routing_proposal=null``. Strict fallback would pause the
-    workflow; this salvager reads the explicit profile-id mention out of the
-    text and turns it into a ``forward`` proposal so the right worker is woken
-    without re-prompting Coordinator.
+    Heuristics (v1.4.3-a2a revision):
 
-    Returns ``None`` if no usable profile_id is mentioned. Always sets
-    ``reason`` so the audit trail records the salvage.
+    - Pick the **last-mentioned** available profile_id in summary/outbound_message,
+      using word-boundary regex. The "from X to Y" pattern reliably puts the
+      target as the last mention. Earlier alphabetical-first picking created
+      new_dou→new_dou self-loops whenever the source was also mentioned.
+    - Refuse to salvage if the picked target equals ``inbound_logical_from_id``:
+      that would create a self-loop delegation (e.g. new_dou responding to its
+      own prior turn). The original null proposal then falls through to the
+      invalid → repair → pause path so the Coordinator can produce a real
+      proposal on a subsequent turn.
+
+    Returns ``None`` if no usable profile_id is mentioned or the loop guard
+    fires. Always sets ``reason`` on success so the audit trail records the
+    salvage.
     """
     if result.routing_proposal is not None:
         return None
@@ -173,23 +186,44 @@ def _salvage_routing_proposal_from_text(
     if not text:
         return None
     text_lower = text.lower()
+
+    import re
+
+    # Find the LAST occurrence (by end position) of each candidate profile_id.
+    last_mentions: list[tuple[int, str]] = []
     for profile_id in sorted(state.available_profiles):
         if profile_id in (state.coordinator_profile_id, "user"):
             continue
-        if profile_id.lower() in text_lower:
-            return RoutingProposal(
-                action="forward",
-                target_profile_id=profile_id,
-                objective=result.summary or "Per coordinator's natural-language intent.",
-                forwarded_content=result.outbound_message or result.summary or text,
-                in_reply_to_message_id=state.inbound_message_id,
-                reason=(
-                    "Coordinator's structured proposal was missing; routing "
-                    "synthesized from a natural-language mention of this "
-                    "profile in summary/outbound_message."
-                ),
-            )
-    return None
+        pattern = r"\b" + re.escape(profile_id.lower()) + r"\b"
+        matches = list(re.finditer(pattern, text_lower))
+        if matches:
+            last_mentions.append((matches[-1].end(), profile_id))
+
+    if not last_mentions:
+        return None
+
+    last_mentions.sort()  # earliest end first; pick the latest
+    target = last_mentions[-1][1]
+
+    # Self-loop guard: refuse if picked target equals the inbound's logical
+    # sender. Creating wake_for(target) when target is the same role whose
+    # result Coordinator is currently reacting to yields a 'new_dou→new_dou'
+    # delegation which the user explicitly flagged as wrong (v1.4.2 post-fix).
+    if target == state.inbound_logical_from_id:
+        return None
+
+    return RoutingProposal(
+        action="forward",
+        target_profile_id=target,
+        objective=result.summary or "Per coordinator's natural-language intent.",
+        forwarded_content=result.outbound_message or result.summary or text,
+        in_reply_to_message_id=state.inbound_message_id,
+        reason=(
+            "Coordinator's structured proposal was missing; routing "
+            "synthesized from the last-mentioned available profile in "
+            "summary/outbound_message."
+        ),
+    )
 
 
 def decide_next(state: DecisionState, result: SessionResult) -> Decision:
