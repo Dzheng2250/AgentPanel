@@ -41,6 +41,32 @@ def _deadline(minutes: int = 15) -> str:
     return (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat()
 
 
+def _normalize_empty_payload(payload: dict) -> dict:
+    """Recursively replace empty strings with None before Pydantic validation.
+
+    The ``submit_turn_result`` tool's JSON Schema declares nullable fields
+    as either an object or null, but JSON Schema does not reject the
+    string ``""``. Pydantic's ``SessionResult.routing_proposal``
+    (``RoutingProposal | None``) and other nullable string fields then
+    fail with ``Input validation error: '' is not of type 'object'`` /
+    ``'<empty>' is not of type 'string'``.
+
+    We collapse any ``""`` we see in the payload to ``None`` so that the
+    existing nullable semantics apply. Non-nullable fields keep their
+    original value and let Pydantic surface the real shape error.
+    """
+    def _walk(value):
+        if isinstance(value, dict):
+            return {k: _walk(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        if value == "":
+            return None
+        return value
+
+    return _walk(payload)
+
+
 class ControlPlaneError(RuntimeError):
     pass
 
@@ -386,6 +412,7 @@ class ControlPlaneService:
         duration_ms: int = 0,
     ) -> dict:
         """Persist one authoritative result and advance the central router."""
+        payload = _normalize_empty_payload(payload)
         result = SessionResult.model_validate(payload)
         async with self.session_factory() as session, session.begin():
             request = await session.get(WakeRequest, wake_request_id)

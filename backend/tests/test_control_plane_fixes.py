@@ -18,6 +18,7 @@ from agent_panel.control_plane.dispatcher import Dispatcher
 from agent_panel.control_plane.service import ControlPlaneService
 from agent_panel.db.control_plane_models import (
     A2AMessage,
+    DispatchDecision,
     TaskWorkflow,
     WakeRequest,
     WorkflowEvent,
@@ -257,3 +258,77 @@ async def test_coordinator_snapshot_history_trimmed_to_ten(session_factory) -> N
         # The last (most recent) message in the snapshot should match the
         # latest insertion.
         assert history[-1]["content"] == "continue"
+
+
+@pytest.mark.asyncio
+async def test_submit_result_tolerates_empty_routing_proposal_string(
+    session_factory,
+) -> None:
+    """Real coordinator bug: model calls ``submit_turn_result`` with
+    ``routing_proposal=""`` instead of omitting it. The JSON Schema
+    permits a string there (the schema doesn't reject ``""``) but
+    Pydantic's ``SessionResult`` chokes because ``routing_proposal:
+    RoutingProposal | None`` rejects ``""``.
+
+    Our defensive normaliser collapses empty strings to ``None`` so the
+    existing ``invalid_coordinator_proposal`` path takes over and the
+    coordinator gets a follow-up repair wake — instead of a hard crash.
+    """
+    service = ControlPlaneService(session_factory)
+    initial_request_id = await service.bootstrap_task("task-1")
+
+    # Simulate dispatcher leasing: in production this happens via
+    # Dispatcher.lease_next(). For the test we just flip the status.
+    async with session_factory() as session, session.begin():
+        from agent_panel.db.control_plane_models import SessionBinding
+        request = await session.get(WakeRequest, initial_request_id)
+        assert request is not None
+        request.status = "running"
+        binding = await session.get(SessionBinding, request.target_session_binding_id)
+        assert binding is not None
+        binding.status = "running"
+        binding.current_request_id = request.id
+
+    payload = {
+        "state": "completed",
+        "summary": "Cross-talk performance task handed to lead comedian",
+        "routing_proposal": "",   # ← the bug from the screenshot
+    }
+
+    # Prior to the fix this raised
+    #   `pydantic_core._pydantic_core.ValidationError: '' is not of type 'object'`
+    result = await service.submit_result(
+        wake_request_id=initial_request_id,
+        payload=payload,
+    )
+    assert result["accepted"] is True
+
+    # After normalization the empty proposal is treated as missing → the
+    # coordinator wakes again with an ``invalid_coordinator_proposal``
+    # reason so it can produce a real proposal.
+    async with session_factory() as session:
+        decisions = (
+            (await session.execute(
+                select(DispatchDecision).where(
+                    DispatchDecision.task_id == "task-1"
+                ).order_by(DispatchDecision.created_at)
+            ))
+            .scalars()
+            .all()
+        )
+        reasons = [d.reason_code for d in decisions]
+        wake_requests = (
+            (await session.execute(
+                select(WakeRequest).where(WakeRequest.task_id == "task-1")
+            ))
+            .scalars()
+            .all()
+        )
+    # The original bootstrap created the first coordinator wake. The
+    # failed submit should have queued a repair wake.
+    assert "invalid_coordinator_proposal" in reasons, (
+        f"expected repair wake, got reasons={reasons!r}"
+    )
+    assert len(wake_requests) >= 2, (
+        f"expected original + repair wake requests, got {len(wake_requests)}"
+    )

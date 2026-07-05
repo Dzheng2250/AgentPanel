@@ -268,8 +268,23 @@ cd backend
 | F1 | `DELETE /api/tasks/{id}` 先调 `_control_plane.cancel_task()`，再 archive `agent_sessions`，最后 DELETE；保证新旧两张表一致收敛 | `backend/src/agent_panel/api/tasks.py` | `test_delete_task_handler_archives_legacy_ledger_and_cancels_via_control_plane` |
 | F2 | `Dispatcher.PROTOCOL_LOOP_THRESHOLD=3`：连续 3 次 `protocol.invalid`（同一 task）硬暂停 workflow，不再无脑回 Coordinator | `backend/src/agent_panel/control_plane/dispatcher.py`（`_maybe_pause_on_protocol_loop` / `_pause_for_user`） | `test_protocol_loop_hard_pauses_after_threshold` |
 | F3 | Coordinator snapshot `conversation_history` 窗口 20 → 10（仅 count-based；token budget deferred） | `backend/src/agent_panel/control_plane/service.py` | `test_coordinator_snapshot_history_trimmed_to_ten` |
+| F4 | `ControlPlaneService.submit_result` 在 Pydantic 校验前做"空串 → None"递归归一：`submit_turn_result` 的 JSON Schema 允许 nullable 字段为 `""`，但 `SessionResult` 拒绝空字符串。空串归 None 后，coordinator 的 `routing_proposal` 缺失 → 落入 `invalid_coordinator_proposal` 修复路径 | `backend/src/agent_panel/control_plane/service.py` (`_normalize_empty_payload`) | `test_submit_result_tolerates_empty_routing_proposal_string` |
 
-新测试在 `backend/tests/test_control_plane_fixes.py`，3 个全绿；既有 29 个测试继续全绿 = **32 passed**。
+新测试在 `backend/tests/test_control_plane_fixes.py`，4 个全绿；既有 29 个测试继续全绿 = **33 passed**。
+
+### v1.1 已观察到的模型行为偏差（待 prompt 层硬化）
+
+F4 的 Pydantic 错误其实泄露了一个更深的脆弱性：**模型会在 `routing_proposal` 里塞空字符串**。可能的原因：
+
+- 模型被 schema 的"必须存在"压力驱动，但它**不知道该填什么 proposal**，所以塞个空串占位。
+- 模型把 `routing_proposal` 错当成一个标量字符串（不是对象）。
+
+backend 的归一化只是**容错**，不解决行为问题。**真正的根治**要在 prompt 层：
+
+- 让 `submit_turn_result` 的 schema 在 prompt 里**显式展示一个完整示例**（"routing_proposal 是对象，包含 action/target_profile_id/objective/..."），让模型学会调用结构。
+- 或者 v1.2 拆成两个 tool（`submit_turn_result` 给 worker，`submit_routing_proposal` 给 coordinator），让 LLM 用 tool name 区分角色。
+
+这部分留 v1.2 / v1.3 修。F4 只是让当前 Coordinator 不崩。
 
 ## 12. 后续建议优先级
 
