@@ -286,6 +286,18 @@ backend 的归一化只是**容错**，不解决行为问题。**真正的根治
 
 这部分留 v1.2 / v1.3 修。F4 只是让当前 Coordinator 不崩。
 
+### v1.1.2 — 补一处 prompt-level 防御（v1.1.1 的 prompt 文档化补丁）
+
+适用情景：F4 normalize 已落地，但若 Coordinator 仍然频繁触发 `invalid_coordinator_proposal` 修复路径，说明**模型在不同会话状态下也会持续犯错**。
+
+`backend/src/agent_panel/prompts/templates/roles/coordinator.md` 在原有规则段后新增 "## `routing_proposal` is an OBJECT, not a string" 段：
+
+- 显式列出 `routing_proposal` 的 JSON 结构
+- 列出 4 种典型错误模式（`""` / `null` / 字符串 / 缺字段），并标注它们都会被 Control Plane 当作 `invalid_coordinator_proposal` 重新唤醒
+- 说明若确实无处可派，正确动作是 `action: "complete_task"` + `forwarded_content: ""` + 有意义的 `reason`，**不是** `routing_proposal: ""`
+
+这条改动只动一个 markdown 模板文件；不改代码、不动 schema、不改 validator。配合 F4（normalize）即可让 Coordinator 在 F3 conversation_history 收窄后仍维持高命中。
+
 ## 12. 后续建议优先级
 
 1. 增加数据库 schema version 和 Alembic/等价 migration，消除启动时手写 ALTER。
