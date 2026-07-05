@@ -579,6 +579,88 @@ pytest: 50 passed（46 → 50，新增 +4）。ruff: 本 commit 改动部分 cle
 
 **独立 lint 债**：仍是 `dispatcher.py:89` 的 SIM105，留独立清理。
 
+### v1.4.4-a2a — 撤回 salvage：CP 重回严格确定性
+
+**用户审视反馈（2026-07-05）**：v1.4.2-a2a 引入 `_salvage_routing_proposal_from_text` 扫描 coord 的 summary/outbound_message 文本猜路由，然后 v1.4.3 在它上面叠 last-mentioned + self-loop guard。本质是在确定性程序里加正则解析自然语言——是反模式。用户直接指出："为什么会出现正则匹配自然语言来确定转发的？不应该有 agent 调用 control panel 服务时，发送确定的字段吗？"
+
+**承认**：
+
+- v1.4.2-a2a 的 salvage 是错误的设计哲学。CP 是状态机（receive structured fields → validate → dispatch），不应该承担 NLU 任务。
+- v1.4.3 的 last-mentioned + self-loop guard 是在错设计上的补丁，不是根治。
+- "替 model 的不听话做妥协"应当通过 (a) 强化 prompt / 系统约定 (b) 收紧 schema 拒收 (c) 让走 repair→pause 的硬暂停出口——而不是 (d) 让 CP 替它猜。
+
+**撤回**（删/还原到 f41ed09 那种严格 determinism）：
+
+| 项 | 撤回前（v1.4.2 / v1.4.3） | 撤回后（v1.4.4） |
+|---|---|---|
+| `domain.py:_salvage_routing_proposal_from_text` 函数 | 存在 | **删除** |
+| `domain.py:Decision.was_salvaged` 字段 | 存在 | **删除** |
+| `domain.py:DecisionState.inbound_logical_from_id` 字段 | 存在 | **删除**（仅为 salvage guard 服务） |
+| `decide_next` 对 `proposal is None or in_reply_to_mismatch` 的处理 | 先调 salvage，命中→wake_session，未命中→invalid | **直接返回 `ask_user + invalid_coordinator_proposal`** |
+| `domain.py:Decision` 所有出口的 `was_salvaged=salvaged_flag` 字段 | 全部去掉 | — |
+| `service.py:_apply_next_decision` 写 `coordinator_proposal_salvaged` workflow_event 的分支 | 存在 | **删除** |
+
+`domain.py:decide_next` 现在长这样（节选）：
+
+```python
+proposal = result.routing_proposal
+if proposal is None or proposal.in_reply_to_message_id != state.inbound_message_id:
+    return Decision(action="ask_user", reason_code="invalid_coordinator_proposal")
+if proposal.action == "complete_task":
+    ...
+```
+
+CP 现在的严格链路（撤销后）：
+
+```
+Coordinator submit
+  ├─ routing_proposal = valid object + 正确 in_reply_to_id → normal dispatch
+  ├─ routing_proposal = null          ─┐
+  ├─ routing_proposal = ""            ─┼──→ invalid → decide_next 返 ask_user + invalid_coordinator_proposal
+  └─ routing_proposal 合法但 in_reply 不对 ┘       │
+                                                ↓
+                       service.py:683 prior_invalid 计数:
+                         1 次失败 → 修复 wake（objective 含 forward + complete_task JSON 模板）
+                         2 次失败 → workflow.status="paused" + user_input_required 事件
+```
+
+设计 §5 / §11 写的"连续两次无效→暂停并询问用户"的硬出口现在被**唯一**承接路径执行，salvage 不再把它当作绕道。
+
+**未触碰**（保留 v1.4.1 / v1.4.2 的好部分）：
+
+- MCP schema 仍拒 `null`（`anyOf: [RoutingProposal obj, ""]`），维持 v1.4.2-a2a 的 schema 收紧。空串仍走 normalize → None → invalid path。
+- `_protocol_repair_prompt` 仍含 forward + complete_task 两份 JSON 模板（v1.4.1-a2a 加的）。
+- service.py:683 的 prior_invalid 拦截逻辑不变（v1.1.0-a2a 加的）。
+- `_apply_next_decision` 在 `decision.action in {"ask_user","wait","pause_task"}` 通用分支里把 coordinator 的 ask_user 落到 user_message 列 / Message 表（design §5 行为）—— 这是个纯结构化流程，没有 salvage。
+- Coordinator 长生命周期、单 Coordinator、单路串行、session_bindings 是路由权威——不动。
+
+**测试**（`backend/tests/test_control_plane_domain.py`，净 -3 条）：
+
+- 撤掉的（v1.4.2 系列）：
+  - test_coordinator_null_proposal_salvages_target_from_text
+  - test_coordinator_null_proposal_no_salvage_when_text_has_no_profile_id
+  - test_worker_null_proposal_does_not_trigger_salvage
+  - test_structured_proposal_takes_precedence_over_salvage
+- 撤掉的（v1.4.3 系列）：
+  - test_salvage_picks_last_mentioned_when_text_names_two_profiles
+  - test_salvage_refuses_self_loop_target_equals_inbound_logical_from
+  - test_salvage_distinguishes_substring_matches_word_boundary
+  - test_salvage_alphabetical_first_picked_wrong_target_regression
+- 新加的（strict-path）：
+  - test_coordinator_null_proposal_always_invalid_path
+  - test_coordinator_empty_string_proposal_always_invalid_path
+  - test_coordinator_in_reply_to_mismatch_always_invalid_path
+  - test_worker_null_proposal_still_wakes_coordinator
+  - test_structured_proposal_targets_correct_role_no_text_consultation
+
+pytest: 47 passed（50 → 47）。新增的 5 条断言"不管 text 里写什么，只要 routing_proposal 不合规就走 invalid_path，CP 永远不看文本"。这是对 v1.4.4 设计哲学的直接验证。
+
+ruff: 本 commit 改动 clean。`dispatcher.py:89` 的 SIM105 仍是历史 lint 债，不属于本 commit。
+
+**给后续 PR 的设计边界**：
+
+v1.4.x 之后想再加"对 coord 文本的 fallback 解析"，需要先在 [docs/PROMPT_FRAMEWORK.md](../PROMPT_FRAMEWORK.md) 这类 doc 里改写"CP 是 NLU"这一假设，且需要 user 评审通过——纯粹的"在 decide_next 里加正则"会被立刻打回。短期最优策略是让 coord 通过 system_prompt + 完整 JSON schema + repair prompt 学会出合法 `RoutingProposal`；实在不出来的，pause + user_input_required 让用户在 UI / 后续手动 wake API 上手动干预（这是 §12 里没补全的"Control Plane API"followup）。
+
 ## 12. 后续建议优先级
 
 1. 增加数据库 schema version 和 Alembic/等价 migration，消除启动时手写 ALTER。
