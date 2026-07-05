@@ -489,9 +489,9 @@ async def test_submission_tool_schema_is_role_specific(session_factory) -> None:
     assert "final" not in coordinator_schema["properties"]
     assert "in_progress" not in coordinator_schema["properties"]["state"]["enum"]
     assert "routing_proposal" in coordinator_schema["required"]
-    assert coordinator_schema["properties"]["routing_proposal"] == {
-        "$ref": "#/$defs/RoutingProposal"
-    }
+    coordinator_variants = coordinator_schema["properties"]["routing_proposal"]["anyOf"]
+    assert {"$ref": "#/$defs/RoutingProposal"} in coordinator_variants
+    assert {"type": "string", "maxLength": 0} in coordinator_variants
     assert "outbound_message" in worker_schema["required"]
     assert worker_schema["properties"]["routing_proposal"]["type"] == "null"
 

@@ -137,3 +137,23 @@ def test_coordinator_complete_task_requires_quiescent_task() -> None:
     decision = decide_next(state("coordinator", has_open_requests=True), result)
     assert decision.action == "wait"
     assert decision.reason_code == "task_not_quiescent"
+
+
+def test_coordinator_forward_recovers_missing_content_fields() -> None:
+    result = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "summary": "Routing to new_dou as lead comedian.",
+            "outbound_message": "The crosstalk performance has restarted.",
+            "routing_proposal": {
+                "action": "forward",
+                "target_profile_id": "new_dou",
+                "in_reply_to_message_id": "message-1",
+                "reason": "The lead comedian opens the dialogue.",
+            },
+        }
+    )
+
+    assert result.routing_proposal is not None
+    assert result.routing_proposal.objective == "Routing to new_dou as lead comedian."
+    assert result.routing_proposal.forwarded_content == "The crosstalk performance has restarted."

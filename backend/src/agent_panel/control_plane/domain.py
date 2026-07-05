@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -40,8 +40,12 @@ class RoutingHint(BaseModel):
 class RoutingProposal(BaseModel):
     action: RoutingAction
     target_profile_id: str | None = None
-    objective: str | None = None
-    forwarded_content: str | None = None
+    objective: str | None = Field(
+        default=None, description="Required for forward/reply; worker goal for this turn."
+    )
+    forwarded_content: str | None = Field(
+        default=None, description="Required for forward/reply; exact content sent to the target."
+    )
     in_reply_to_message_id: str
     reason: str
 
@@ -77,6 +81,31 @@ class SessionResult(BaseModel):
     routing_hint: RoutingHint | None = None
     routing_proposal: RoutingProposal | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def complete_routing_proposal(cls, value: Any) -> Any:
+        """Fill recoverable coordinator omissions before strict validation.
+
+        Models occasionally provide a valid forward target but omit the two content fields.
+        Both have deterministic equivalents in the enclosing result, so rejecting the whole
+        turn only creates a protocol loop without adding information.
+        """
+        if not isinstance(value, dict):
+            return value
+        proposal = value.get("routing_proposal")
+        if not isinstance(proposal, dict) or proposal.get("action") not in {"forward", "reply"}:
+            return value
+        normalized = dict(value)
+        normalized_proposal = dict(proposal)
+        summary = normalized.get("summary")
+        outbound = normalized.get("outbound_message")
+        if not normalized_proposal.get("objective") and summary:
+            normalized_proposal["objective"] = summary
+        if not normalized_proposal.get("forwarded_content"):
+            normalized_proposal["forwarded_content"] = outbound or summary
+        normalized["routing_proposal"] = normalized_proposal
+        return normalized
+
     @model_validator(mode="after")
     def validate_final_semantics(self) -> SessionResult:
         if self.state == "in_progress":
@@ -100,8 +129,12 @@ class Decision(BaseModel):
     action: DecisionAction
     reason_code: str
     target_profile_id: str | None = None
-    objective: str | None = None
-    forwarded_content: str | None = None
+    objective: str | None = Field(
+        default=None, description="Required for forward/reply; worker goal for this turn."
+    )
+    forwarded_content: str | None = Field(
+        default=None, description="Required for forward/reply; exact content sent to the target."
+    )
     message_kind: str | None = None
 
 

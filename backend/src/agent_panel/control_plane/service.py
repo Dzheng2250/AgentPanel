@@ -28,6 +28,7 @@ from agent_panel.db.control_plane_models import (
 from agent_panel.db.models import (
     AgentGroupMembership,
     AgentProfile,
+    AgentSession,
     Message,
     Task,
     _utcnow,
@@ -42,19 +43,14 @@ def _deadline(minutes: int = 15) -> str:
 
 
 def _normalize_empty_payload(payload: dict) -> dict:
-    """Recursively replace empty strings with None before Pydantic validation.
+    """Collapse legacy empty placeholders before Pydantic validation.
 
-    The ``submit_turn_result`` tool's JSON Schema declares nullable fields
-    as either an object or null, but JSON Schema does not reject the
-    string ``""``. Pydantic's ``SessionResult.routing_proposal``
-    (``RoutingProposal | None``) and other nullable string fields then
-    fail with ``Input validation error: '' is not of type 'object'`` /
-    ``'<empty>' is not of type 'string'``.
-
-    We collapse any ``""`` we see in the payload to ``None`` so that the
-    existing nullable semantics apply. Non-nullable fields keep their
-    original value and let Pydantic surface the real shape error.
+    The role-specific MCP schema deliberately admits only the empty string as a
+    compatibility value for nullable structured fields. This function runs inside
+    the tool handler, converts that sentinel to ``None``, and lets the deterministic
+    invalid-proposal path create a repair request instead of raising a hard error.
     """
+
     def _walk(value):
         if isinstance(value, dict):
             return {k: _walk(v) for k, v in value.items()}
@@ -904,6 +900,39 @@ class ControlPlaneService:
                     if binding.status == "inactive":
                         binding.status = "sleeping"
                         binding.current_request_id = None
+                    latest_request = (
+                        await session.execute(
+                            select(WakeRequest)
+                            .where(
+                                WakeRequest.target_session_binding_id == binding.id,
+                                WakeRequest.status.in_({"failed", "dead_letter"}),
+                            )
+                            .order_by(WakeRequest.created_at.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    last_error = (
+                        json.loads(latest_request.last_error_json or "{}")
+                        if latest_request is not None
+                        else {}
+                    )
+                    if last_error.get("code") == "protocol_invalid":
+                        external_session_id = binding.external_session_id
+                        binding.external_session_id = None
+                        binding.metadata_json = "{}"
+                        binding.status = "sleeping"
+                        binding.current_request_id = None
+                        if external_session_id:
+                            provider_session = (
+                                await session.execute(
+                                    select(AgentSession).where(
+                                        AgentSession.session_id == external_session_id
+                                    )
+                                )
+                            ).scalar_one_or_none()
+                            if provider_session is not None:
+                                provider_session.is_active = False
+                                provider_session.last_active_at = _utcnow()
                 session.add(
                     WorkflowEvent(
                         task_id=task.id,

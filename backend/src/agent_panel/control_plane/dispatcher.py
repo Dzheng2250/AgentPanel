@@ -322,10 +322,7 @@ class Dispatcher:
                 self._run_provider_turn(
                     provider,
                     session_ref,
-                    (
-                        "Protocol repair required: the previous response did not call "
-                        "submit_turn_result. Call it exactly once now with the final result."
-                    ),
+                    self._protocol_repair_prompt(profile.id, snapshot),
                     runtime_tool,
                     context,
                 ),
@@ -333,6 +330,38 @@ class Dispatcher:
             )
         if not submitted:
             await self.mark_protocol_invalid(request.id)
+            await provider.close_session(session_ref)
+
+    @staticmethod
+    def _protocol_repair_prompt(profile_id: str, snapshot: ContextSnapshot) -> str:
+        envelope = json.loads(snapshot.content_json)
+        inbound = envelope.get("inbound_message") or {}
+        if profile_id == "coordinator":
+            example = {
+                "state": "completed",
+                "summary": "Route this message to the selected active role.",
+                "routing_proposal": {
+                    "action": "forward",
+                    "target_profile_id": "REQUIRED_ACTIVE_PROFILE_ID",
+                    "objective": "One concrete objective for the target role.",
+                    "forwarded_content": "The complete content the target role must receive.",
+                    "in_reply_to_message_id": inbound.get("message_id"),
+                    "reason": "Why this target should handle the message.",
+                },
+            }
+        else:
+            example = {
+                "state": "completed",
+                "summary": "What was completed in this wake request.",
+                "outbound_message": "The complete business response for the logical sender.",
+            }
+        return (
+            "PROTOCOL REPAIR. Your prior submit_turn_result call was rejected. "
+            "Do not send a natural-language response and do not use empty strings, null, XML, "
+            "or a JSON-encoded string for object fields. Call submit_turn_result exactly once "
+            "using this JSON shape; replace placeholder values while preserving the exact "
+            f"in_reply_to_message_id:\n{json.dumps(example, ensure_ascii=False, indent=2)}"
+        )
 
     async def _release_if_canceled(self, request_id: str, binding_id: str) -> bool:
         async with self.session_factory() as session, session.begin():
@@ -442,7 +471,17 @@ class Dispatcher:
         ]
         required = schema.setdefault("required", [])
         if profile_id == "coordinator":
-            properties["routing_proposal"] = {"$ref": "#/$defs/RoutingProposal"}
+            properties["routing_proposal"] = {
+                "description": (
+                    "A structured routing object. Empty string/null are accepted only for "
+                    "legacy recovery and will trigger a new coordinator repair request."
+                ),
+                "anyOf": [
+                    {"$ref": "#/$defs/RoutingProposal"},
+                    {"type": "string", "maxLength": 0},
+                    {"type": "null"},
+                ],
+            }
             required.append("routing_proposal")
             role_description = "Coordinator calls must include one non-null routing_proposal."
         else:
@@ -535,8 +574,22 @@ class Dispatcher:
             request.last_error_json = json.dumps({"code": "protocol_invalid"})
             binding = await session.get(SessionBinding, request.target_session_binding_id)
             if binding:
+                external_session_id = binding.external_session_id
                 binding.status = "sleeping"
                 binding.current_request_id = None
+                binding.external_session_id = None
+                binding.metadata_json = "{}"
+                if external_session_id:
+                    provider_session = (
+                        await session.execute(
+                            select(AgentSession).where(
+                                AgentSession.session_id == external_session_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if provider_session is not None:
+                        provider_session.is_active = False
+                        provider_session.last_active_at = _utcnow()
             existing = (
                 await session.execute(
                     select(SessionOutput).where(SessionOutput.wake_request_id == request.id)
@@ -652,9 +705,7 @@ class Dispatcher:
             task_id,
             self.PROTOCOL_LOOP_THRESHOLD,
         )
-        await self._pause_for_user(
-            task_id, reason="protocol_repair_loop_threshold_reached"
-        )
+        await self._pause_for_user(task_id, reason="protocol_repair_loop_threshold_reached")
 
     async def _pause_for_user(self, task_id: str, *, reason: str) -> None:
         """Pause the workflow and emit ``user_input_required``.

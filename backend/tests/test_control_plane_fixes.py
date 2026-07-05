@@ -64,7 +64,9 @@ async def session_factory():
                 system_prompt="Writes",
             )
         )
-        session.add(AgentGroupMembership(group_id="g", agent_profile_id="writer", role_in_group="performer"))
+        session.add(
+            AgentGroupMembership(group_id="g", agent_profile_id="writer", role_in_group="performer")
+        )
         session.add(
             Task(
                 id="task-1",
@@ -125,9 +127,7 @@ async def test_delete_task_handler_archives_legacy_ledger_and_cancels_via_contro
         assert workflow is not None
         assert workflow.status == "canceled"
         ledger = (
-            (await session.execute(
-                select(AgentSession).where(AgentSession.task_id == "task-1")
-            ))
+            (await session.execute(select(AgentSession).where(AgentSession.task_id == "task-1")))
             .scalars()
             .all()
         )
@@ -172,9 +172,7 @@ async def test_protocol_loop_hard_pauses_after_threshold(session_factory) -> Non
     async with session_factory() as session:
         wf = await session.get(TaskWorkflow, "task-1")
         events = (
-            (await session.execute(
-                select(WorkflowEvent).where(WorkflowEvent.task_id == "task-1")
-            ))
+            (await session.execute(select(WorkflowEvent).where(WorkflowEvent.task_id == "task-1")))
             .scalars()
             .all()
         )
@@ -198,9 +196,7 @@ async def test_protocol_loop_hard_pauses_after_threshold(session_factory) -> Non
     async with session_factory() as session:
         wf = await session.get(TaskWorkflow, "task-1")
         events = (
-            (await session.execute(
-                select(WorkflowEvent).where(WorkflowEvent.task_id == "task-1")
-            ))
+            (await session.execute(select(WorkflowEvent).where(WorkflowEvent.task_id == "task-1")))
             .scalars()
             .all()
         )
@@ -208,7 +204,10 @@ async def test_protocol_loop_hard_pauses_after_threshold(session_factory) -> Non
     assert wf is not None
     assert wf.status == "paused"
     assert len(paused_events) == 1
-    assert paused_events[0].payload_json and "protocol_repair_loop_threshold_reached" in paused_events[0].payload_json
+    assert (
+        paused_events[0].payload_json
+        and "protocol_repair_loop_threshold_reached" in paused_events[0].payload_json
+    )
 
 
 @pytest.mark.asyncio
@@ -224,7 +223,8 @@ async def test_coordinator_snapshot_history_trimmed_to_ten(session_factory) -> N
         assert initial_request is not None
         conversation_id = (
             (await session.get(A2AMessage, initial_request.route_message_id)).conversation_id
-            if initial_request.route_message_id else "x"
+            if initial_request.route_message_id
+            else "x"
         )
 
     async with session_factory() as session, session.begin():
@@ -241,13 +241,12 @@ async def test_coordinator_snapshot_history_trimmed_to_ten(session_factory) -> N
                 )
             )
 
-    new_request_id = await service.route_user_message(
-        task_id="task-1", content="continue"
-    )
+    new_request_id = await service.route_user_message(task_id="task-1", content="continue")
 
     async with session_factory() as session:
         new_request = await session.get(WakeRequest, new_request_id)
         from agent_panel.db.control_plane_models import ContextSnapshot
+
         snapshot = await session.get(ContextSnapshot, new_request.context_snapshot_id)
         import json
 
@@ -264,15 +263,8 @@ async def test_coordinator_snapshot_history_trimmed_to_ten(session_factory) -> N
 async def test_submit_result_tolerates_empty_routing_proposal_string(
     session_factory,
 ) -> None:
-    """Real coordinator bug: model calls ``submit_turn_result`` with
-    ``routing_proposal=""`` instead of omitting it. The JSON Schema
-    permits a string there (the schema doesn't reject ``""``) but
-    Pydantic's ``SessionResult`` chokes because ``routing_proposal:
-    RoutingProposal | None`` rejects ``""``.
-
-    Our defensive normaliser collapses empty strings to ``None`` so the
-    existing ``invalid_coordinator_proposal`` path takes over and the
-    coordinator gets a follow-up repair wake — instead of a hard crash.
+    """The MCP boundary admits the empty legacy sentinel so the handler can
+    normalize it and queue a deterministic coordinator repair request.
     """
     service = ControlPlaneService(session_factory)
     initial_request_id = await service.bootstrap_task("task-1")
@@ -281,6 +273,7 @@ async def test_submit_result_tolerates_empty_routing_proposal_string(
     # Dispatcher.lease_next(). For the test we just flip the status.
     async with session_factory() as session, session.begin():
         from agent_panel.db.control_plane_models import SessionBinding
+
         request = await session.get(WakeRequest, initial_request_id)
         assert request is not None
         request.status = "running"
@@ -292,7 +285,7 @@ async def test_submit_result_tolerates_empty_routing_proposal_string(
     payload = {
         "state": "completed",
         "summary": "Cross-talk performance task handed to lead comedian",
-        "routing_proposal": "",   # ← the bug from the screenshot
+        "routing_proposal": "",  # ← the bug from the screenshot
     }
 
     # Prior to the fix this raised
@@ -308,19 +301,19 @@ async def test_submit_result_tolerates_empty_routing_proposal_string(
     # reason so it can produce a real proposal.
     async with session_factory() as session:
         decisions = (
-            (await session.execute(
-                select(DispatchDecision).where(
-                    DispatchDecision.task_id == "task-1"
-                ).order_by(DispatchDecision.created_at)
-            ))
+            (
+                await session.execute(
+                    select(DispatchDecision)
+                    .where(DispatchDecision.task_id == "task-1")
+                    .order_by(DispatchDecision.created_at)
+                )
+            )
             .scalars()
             .all()
         )
         reasons = [d.reason_code for d in decisions]
         wake_requests = (
-            (await session.execute(
-                select(WakeRequest).where(WakeRequest.task_id == "task-1")
-            ))
+            (await session.execute(select(WakeRequest).where(WakeRequest.task_id == "task-1")))
             .scalars()
             .all()
         )
@@ -332,3 +325,130 @@ async def test_submit_result_tolerates_empty_routing_proposal_string(
     assert len(wake_requests) >= 2, (
         f"expected original + repair wake requests, got {len(wake_requests)}"
     )
+
+
+@pytest.mark.asyncio
+async def test_coordinator_tool_schema_routes_empty_legacy_value_to_handler(
+    session_factory,
+) -> None:
+    dispatcher = Dispatcher(session_factory, ControlPlaneService(session_factory))
+    schema = dispatcher._submission_tool("coordinator").input_schema
+    variants = schema["properties"]["routing_proposal"]["anyOf"]
+
+    assert {"$ref": "#/$defs/RoutingProposal"} in variants
+    assert {"type": "string", "maxLength": 0} in variants
+    assert "routing_proposal" in schema["required"]
+
+
+@pytest.mark.asyncio
+async def test_protocol_repair_prompt_contains_exact_object_shape(session_factory) -> None:
+    from agent_panel.db.control_plane_models import ContextSnapshot
+
+    snapshot = ContextSnapshot(
+        task_id="task-1",
+        agent_run_id="run-1",
+        state_version=1,
+        content_json='{"inbound_message":{"message_id":"message-exact"}}',
+    )
+    prompt = Dispatcher._protocol_repair_prompt("coordinator", snapshot)
+
+    assert '"routing_proposal": {' in prompt
+    assert '"objective":' in prompt
+    assert '"forwarded_content":' in prompt
+    assert '"in_reply_to_message_id": "message-exact"' in prompt
+    assert "do not use empty strings" in prompt.lower()
+
+
+@pytest.mark.asyncio
+async def test_protocol_exhaustion_retires_poisoned_provider_session(
+    session_factory,
+) -> None:
+    from agent_panel.db.control_plane_models import SessionBinding
+
+    service = ControlPlaneService(session_factory)
+    request_id = await service.bootstrap_task("task-1")
+    async with session_factory() as session, session.begin():
+        request = await session.get(WakeRequest, request_id)
+        assert request is not None
+        binding = await session.get(SessionBinding, request.target_session_binding_id)
+        assert binding is not None
+        request.status = "running"
+        binding.status = "running"
+        binding.current_request_id = request.id
+        binding.external_session_id = "poisoned-session"
+        binding.metadata_json = '{"prompt_version":"old"}'
+        session.add(
+            AgentSession(
+                agent_profile_id="coordinator",
+                session_id="poisoned-session",
+                cwd=".",
+                task_id="task-1",
+            )
+        )
+
+    dispatcher = Dispatcher(session_factory, service)
+    await dispatcher.mark_protocol_invalid(request_id)
+
+    async with session_factory() as session:
+        binding = (
+            await session.execute(select(SessionBinding).where(SessionBinding.task_id == "task-1"))
+        ).scalar_one()
+        provider_session = (
+            await session.execute(
+                select(AgentSession).where(AgentSession.session_id == "poisoned-session")
+            )
+        ).scalar_one()
+    assert binding.external_session_id is None
+    assert binding.metadata_json == "{}"
+    assert provider_session.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_user_message_recovers_pre_fix_protocol_invalid_session(
+    session_factory,
+) -> None:
+    from agent_panel.db.control_plane_models import SessionBinding
+
+    service = ControlPlaneService(session_factory)
+    request_id = await service.bootstrap_task("task-1")
+    async with session_factory() as session, session.begin():
+        task = await session.get(Task, "task-1")
+        workflow = await session.get(TaskWorkflow, "task-1")
+        request = await session.get(WakeRequest, request_id)
+        assert task is not None and workflow is not None and request is not None
+        binding = await session.get(SessionBinding, request.target_session_binding_id)
+        assert binding is not None
+        task.status = "in_progress"
+        workflow.status = "paused"
+        request.status = "failed"
+        request.last_error_json = '{"code":"protocol_invalid"}'
+        binding.status = "sleeping"
+        binding.external_session_id = "legacy-poisoned-session"
+        binding.metadata_json = '{"prompt_version":"old"}'
+        session.add(
+            AgentSession(
+                agent_profile_id="coordinator",
+                session_id="legacy-poisoned-session",
+                cwd=".",
+                task_id="task-1",
+            )
+        )
+
+    new_request_id = await service.route_user_message(
+        task_id="task-1", content="Continue with a clean coordinator session"
+    )
+
+    async with session_factory() as session:
+        new_request = await session.get(WakeRequest, new_request_id)
+        assert new_request is not None
+        binding = await session.get(SessionBinding, new_request.target_session_binding_id)
+        provider_session = (
+            await session.execute(
+                select(AgentSession).where(AgentSession.session_id == "legacy-poisoned-session")
+            )
+        ).scalar_one()
+    assert binding is not None
+    assert binding.external_session_id is None
+    assert binding.status == "sleeping"
+    assert provider_session.is_active is False
+    assert new_request.status == "pending"
