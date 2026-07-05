@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_panel.control_plane.service import ControlPlaneError, ControlPlaneService
 from agent_panel.db.repo import MessageRepo
 from agent_panel.db.session import SessionLocal
 from agent_panel.orchestration.router import MessageRouter
@@ -32,17 +34,19 @@ class MessageCreate(BaseModel):
     decision_severity: str | None = None
 
 
-async def get_session() -> AsyncSession:
+async def get_session() -> AsyncIterator[AsyncSession]:
     async with SessionLocal() as s:
         yield s
 
 
 _router_instance: MessageRouter | None = None
+_control_plane: ControlPlaneService | None = None
 
 
-def set_router(r: MessageRouter) -> None:
-    global _router_instance
+def set_router(r: MessageRouter, control_plane: ControlPlaneService) -> None:
+    global _router_instance, _control_plane
     _router_instance = r
+    _control_plane = control_plane
 
 
 @router.post("", status_code=201)
@@ -69,6 +73,17 @@ async def create_message(body: MessageCreate, session: AsyncSession = Depends(ge
         decision_verdict=body.decision_verdict,
         decision_severity=body.decision_severity,
     )
+    if _control_plane is not None and body.task_id:
+        try:
+            await _control_plane.route_user_message(
+                task_id=body.task_id,
+                content=body.content,
+                mentions=body.mentions,
+                in_reply_to_id=body.parent_id,
+            )
+        except ControlPlaneError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     return {
         "id": msg.id,
         "task_id": msg.task_id,

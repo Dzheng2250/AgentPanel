@@ -432,3 +432,16 @@ complete_request(request_id, provider_result) → output_id
 - WebSocket 丢失不影响最终状态；
 - 重复 response 不重复创建 Artifact 或派遣；
 - stale version 返回 409 或仅保存为不生效历史。
+
+## Implemented v1 endpoints
+
+- `GET /api/tasks/{task_id}/control-plane`
+- `GET /api/agent-runs/{run_id}`
+- `POST /api/agent-runs/{run_id}/messages`
+- `POST /api/wake-requests/{request_id}/retry`
+- `POST /api/wake-requests/{request_id}/cancel`
+- `POST /api/wake-requests/{request_id}/replay`
+
+Legacy WorkItem claim/commit/decision/summary commands return HTTP 410. Structured Session results
+are accepted only through `submit_turn_result`; raw Provider text is diagnostic and never drives
+state transitions.

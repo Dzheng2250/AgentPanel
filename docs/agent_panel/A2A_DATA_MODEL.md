@@ -427,3 +427,19 @@ Provider 网络调用永远不进入数据库事务。
 6. 切换读取与派遣路径；
 7. 停止旧 Router/Loop 写入；
 8. 后续 migration 删除废弃字段。
+
+## Implemented v1 notes
+
+The models in `db/control_plane_models.py` are the executable schema. v1 includes workflow,
+descriptor, run/message, session binding, request, output, artifact, decision, snapshot and event
+tables. Additive startup compatibility upgrades and session-ledger reconciliation keep existing
+development databases usable; destructive prototype migrations are not attempted.
+`UNIQUE(task_id, agent_profile_id)` protects SessionBinding and WakeRequest `dedupe_key` plus
+SessionOutput `wake_request_id` provide idempotency.
+
+## Session Table Authority
+
+- `session_bindings` owns Control Plane routing state, mailbox occupancy, and the external Provider Session selected for a task/profile.
+- `agent_sessions` records the actual Provider Session lifecycle, activity, metadata, and cumulative cost for diagnostics and compatibility.
+- `session_bindings.external_session_id` maps to `agent_sessions.session_id`. Startup reconciliation backfills missing ledger rows idempotently.
+- Task completion or abort does not delete either record. A later user message can resume the workflow and reuse the binding. Task deletion archives the provider-session ledger according to the existing retention policy.

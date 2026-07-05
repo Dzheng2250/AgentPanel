@@ -18,11 +18,11 @@ export function GroupManager() {
   const [showCreateGroup, setShowCreateGroup] = useState(false);
   const [newProfile, setNewProfile] = useState<{
     id: string; display_name: string; role: AgentRole; backend: Backend;
-    capabilities: string; system_prompt: string;
+    capabilities: string; description: string; system_prompt: string;
     git_user_name: string; git_user_email: string;
   }>({
     id: '', display_name: '', role: 'custom', backend: 'claude-code',
-    capabilities: '', system_prompt: '',
+    capabilities: '', description: '', system_prompt: '',
     git_user_name: '', git_user_email: 'claude@anthropic.com',
   });
   const [newGroup, setNewGroup] = useState<{
@@ -46,7 +46,7 @@ export function GroupManager() {
         ...newProfile,
         capabilities: newProfile.capabilities.split(',').map(s => s.trim()).filter(Boolean),
       });
-      setNewProfile({ ...newProfile, id: '', display_name: '', capabilities: '', system_prompt: '' });
+      setNewProfile({ ...newProfile, id: '', display_name: '', capabilities: '', description: '', system_prompt: '' });
       setShowCreate(false);
     } catch (e: any) {
       alert(`创建失败: ${e.message}`);
@@ -80,6 +80,16 @@ export function GroupManager() {
     if (!confirm(`删除组「${g.name}」?成员关系会被取消，但 agent profile 会保留。`)) return;
     try {
       await deleteGroup(g.id);
+    } catch (e: any) {
+      alert(`删除失败: ${e.message}`);
+    }
+  };
+  const onDeleteProfile = async (p: AgentProfile) => {
+    if (!confirm(`删除 ${p.display_name}? 该角色会从所有组中移除，历史记录仍会保留。`)) return;
+    try {
+      await deleteProfile(p.id);
+      await fetchGroups();
+      if (viewingAgent?.id === p.id) setViewingAgent(null);
     } catch (e: any) {
       alert(`删除失败: ${e.message}`);
     }
@@ -194,6 +204,12 @@ export function GroupManager() {
             </div>
           </div>
           <div>
+            <label className="text-xs text-slate-400">协作职责描述（会公开给组内 Agent）</label>
+            <textarea className="input mt-1 text-sm" rows={2} value={newProfile.description}
+              onChange={e => setNewProfile({ ...newProfile, description: e.target.value })}
+              placeholder="例如：负责相声中的捧哏，根据逗哏内容接话" />
+          </div>
+          <div>
             <label className="text-xs text-slate-400">System Prompt</label>
             <textarea className="input mt-1 text-sm font-mono" rows={6} value={newProfile.system_prompt}
               onChange={e => setNewProfile({ ...newProfile, system_prompt: e.target.value })}
@@ -300,9 +316,9 @@ export function GroupManager() {
             {!p.is_builtin && (
               <button
                 className="text-xs text-red-400 hover:text-red-300"
-                onClick={(e) => {
+                onClick={async (e) => {
                   e.stopPropagation();
-                  if (confirm(`删除 ${p.display_name}?`)) deleteProfile(p.id);
+                  await onDeleteProfile(p);
                 }}
               >×</button>
             )}

@@ -145,6 +145,7 @@ def test_registry_only_advertises_implemented_provider():
 @pytest.mark.asyncio
 async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
     seen_options = []
+    rename_attempts = []
 
     class Options:
         def __init__(self, **kwargs):
@@ -196,11 +197,17 @@ async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
             yield AssistantMessage([TextBlock("answer")])
             yield ResultMessage()
 
+    def rename_session(session_id, title, directory=None):
+        rename_attempts.append((session_id, title, directory))
+        if len(rename_attempts) == 1:
+            raise FileNotFoundError(session_id)
+
     sdk = SimpleNamespace(
         AssistantMessage=AssistantMessage,
         ClaudeAgentOptions=Options,
         ClaudeSDKClient=Client,
         ResultMessage=ResultMessage,
+        rename_session=rename_session,
         TextBlock=TextBlock,
         ToolUseBlock=ToolUseBlock,
         ToolResultBlock=ToolResultBlock,
@@ -213,13 +220,21 @@ async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
             profile_id="writer",
             cwd="D:/workspace",
             task_id="T-1",
+            session_title="EditBoard [writer:writer] task:T-1",
             system_instruction="role",
         )
     )
     events = [event async for event in provider.run_turn(ref, TurnRequest(prompt="next"))]
 
-    assert ref.external_id == "claude-sid"
-    # Bootstrap constructs Options once with preset+append system_prompt.
+    assert seen_options[0]["session_id"] == ref.external_id
+    assert ref.external_id != "claude-sid"
+    assert provider.capabilities().session_titles is True
+    assert ref.metadata["session_title"] == "EditBoard [writer:writer] task:T-1"
+    assert rename_attempts == [
+        (ref.external_id, "EditBoard [writer:writer] task:T-1", "D:/workspace"),
+        (ref.external_id, "EditBoard [writer:writer] task:T-1", "D:/workspace"),
+    ]
+    # Session construction injects preset+append without consuming a model turn.
     assert seen_options[0]["system_prompt"]["preset"] == "claude_code"
     # v0.4.x fix: ClaudeSDKClient is cached per session, so run_turn reuses
     # the bootstrap client instead of constructing Options again. Only one

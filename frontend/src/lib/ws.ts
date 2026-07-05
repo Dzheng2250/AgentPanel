@@ -17,6 +17,11 @@ export class WSClient {
   }
 
   start() {
+    if (
+      this.shouldRun &&
+      this.ws &&
+      (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)
+    ) return;
     this.shouldRun = true;
     this.connect();
   }
@@ -40,6 +45,10 @@ export class WSClient {
 
   private connect() {
     if (!this.shouldRun) return;
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)
+    ) return;
     this.ws = new WebSocket(this.url);
     this.ws.onopen = () => {
       this.retryDelay = 1000;
@@ -54,6 +63,7 @@ export class WSClient {
       }
     };
     this.ws.onclose = () => {
+      this.ws = null;
       if (!this.shouldRun) return;
       const delay = Math.min(this.maxRetry, this.retryDelay) + Math.random() * 500;
       this.retryDelay = Math.min(this.maxRetry, this.retryDelay * 2);

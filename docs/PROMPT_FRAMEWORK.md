@@ -607,3 +607,20 @@ class Agent.notify_new_message(self, msg: Message):
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | 0.1 | 2026-07-03 | 初稿骨架 |
+## 11. Control Plane v1 result contract
+
+A role baseline is injected only when a Provider Session is created. Every subsequent turn receives
+a versioned WakeRequest envelope containing one objective, workflow state version and context
+references. Agents may use normal Provider tools but cannot wake, resume or interrupt another
+Session. Each turn must finish by calling `submit_turn_result` exactly once. Missing submission is
+repaired once in the same Session and then becomes `protocol.invalid`.
+
+The tool input contains state, summary, optional status reason and artifacts. Coordinator calls
+require one routing proposal; ordinary-role calls require one outbound message. Task/run/request/session identity is injected by the host and is
+not accepted from model output. See `agent_panel/A2A_CONTROL_PLANE_DEV.md`.
+
+## Result Tool Contract
+
+`submit_turn_result.state` describes the current WakeRequest, not the overall Task. A role that has produced its requested output or a Coordinator routing proposal uses `completed`. The generated runtime-tool schema is role-specific: Coordinator must provide a non-null `routing_proposal`; ordinary roles must provide a non-empty `outbound_message` and cannot submit a routing proposal. The redundant `final` input is hidden from the tool schema and derived by the Control Plane. Legacy `final` and `in_progress` payloads are accepted and normalized for existing sessions.
+
+Ordinary-role wake envelopes intentionally omit conversation history, full task description, and the group roster. Coordinator alone receives bounded routing history and the member directory. Relevant feedback must be placed in the current routed message or explicit context references.

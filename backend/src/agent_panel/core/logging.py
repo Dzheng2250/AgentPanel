@@ -9,8 +9,8 @@ import json
 import logging
 import logging.handlers
 import sys
+from collections import deque
 from datetime import datetime
-from pathlib import Path
 
 import structlog
 
@@ -29,11 +29,31 @@ class JsonFormatter(logging.Formatter):
         }
         # 把 structlog 的 extra 字段加进来
         for key, value in record.__dict__.items():
-            if key not in ("name", "msg", "args", "levelname", "levelno", "pathname",
-                          "filename", "module", "exc_info", "exc_text", "stack_info",
-                          "lineno", "funcName", "created", "msecs", "relativeCreated",
-                          "thread", "threadName", "processName", "process",
-                          "getMessage", "message", "asctime"):
+            if key not in (
+                "name",
+                "msg",
+                "args",
+                "levelname",
+                "levelno",
+                "pathname",
+                "filename",
+                "module",
+                "exc_info",
+                "exc_text",
+                "stack_info",
+                "lineno",
+                "funcName",
+                "created",
+                "msecs",
+                "relativeCreated",
+                "thread",
+                "threadName",
+                "processName",
+                "process",
+                "getMessage",
+                "message",
+                "asctime",
+            ):
                 log_data[key] = value
         if record.exc_info:
             log_data["exception"] = self.formatException(record.exc_info)
@@ -57,10 +77,12 @@ def setup_logging() -> None:
     if settings.log_json:
         console.setFormatter(JsonFormatter())
     else:
-        console.setFormatter(logging.Formatter(
-            "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        ))
+        console.setFormatter(
+            logging.Formatter(
+                "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
     root.addHandler(console)
 
     # --- File handler (每日滚动，JSON) ---
@@ -69,12 +91,12 @@ def setup_logging() -> None:
         log_file,
         when="midnight",
         interval=1,
-        backupCount=14,    # 保留 14 天
+        backupCount=14,  # 保留 14 天
         encoding="utf-8",
         utc=True,
     )
     file_handler.setFormatter(JsonFormatter())
-    file_handler.suffix = "%Y-%m-%d.log"   # panel-2026-07-03.log 形式
+    file_handler.suffix = "%Y-%m-%d.log"  # panel-2026-07-03.log 形式
     root.addHandler(file_handler)
 
     # --- structlog 配置（让业务代码用 structlog 写，自动转成 stdlib 日志）---
@@ -85,8 +107,9 @@ def setup_logging() -> None:
             structlog.processors.StackInfoRenderer(),
             structlog.dev.set_exc_info,
             structlog.processors.TimeStamper(fmt="iso"),
-            structlog.dev.ConsoleRenderer(colors=False) if not settings.log_json
-                else structlog.processors.JSONRenderer(),
+            structlog.dev.ConsoleRenderer(colors=False)
+            if not settings.log_json
+            else structlog.processors.JSONRenderer(),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(
             getattr(logging, settings.log_level.upper())
@@ -103,36 +126,31 @@ def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:
 
 # --- 日志读取工具（给前端 /api/logs 用） ---
 
+
 def read_recent_logs(max_lines: int = 200) -> list[dict]:
-    """读最近 N 行日志（从所有日志文件里取最新的）。"""
+    """Return the newest N entries across all rotated files in chronological order."""
     log_dir = settings.log_dir
     if not log_dir.exists():
         return []
 
-    # 找最新的日志文件
-    log_files = sorted(log_dir.glob("panel-*.log"), reverse=True)
-    if not log_files:
-        return []
-
-    lines: list[dict] = []
-    for lf in log_files:
+    # Read oldest to newest into a bounded deque. Reading newest files first and
+    # slicing the tail drops current logs when older files push them out.
+    log_files = sorted(log_dir.glob("panel-*.log"))
+    lines: deque[dict] = deque(maxlen=max_lines)
+    for log_file in log_files:
         try:
-            with lf.open("r", encoding="utf-8") as f:
-                for raw in f:
+            with log_file.open("r", encoding="utf-8") as handle:
+                for raw in handle:
                     raw = raw.strip()
                     if not raw:
                         continue
                     try:
                         lines.append(json.loads(raw))
                     except json.JSONDecodeError:
-                        # 非 JSON 行（启动前 structlog 没接管时）
-                        lines.append({"ts": "", "level": "INFO",
-                                      "logger": "raw", "msg": raw})
-            if len(lines) >= max_lines:
-                break
-        except Exception:
+                        lines.append({"ts": "", "level": "INFO", "logger": "raw", "msg": raw})
+        except OSError:
             continue
-    return lines[-max_lines:]
+    return list(lines)
 
 
 def list_log_files() -> list[dict]:
@@ -144,11 +162,13 @@ def list_log_files() -> list[dict]:
     for lf in sorted(log_dir.glob("panel-*.log"), reverse=True):
         try:
             stat = lf.stat()
-            files.append({
-                "name": lf.name,
-                "size_bytes": stat.st_size,
-                "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat() + "Z",
-            })
+            files.append(
+                {
+                    "name": lf.name,
+                    "size_bytes": stat.st_size,
+                    "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat() + "Z",
+                }
+            )
         except Exception:
             continue
     return files

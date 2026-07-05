@@ -6,6 +6,7 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import { wsClient } from '../lib/ws';
 import { api } from '../lib/api';
 import type { WorkItem, Message, AgentGroup } from '../types';
+import { ControlPlanePanel } from '../components/control-plane/ControlPlanePanel';
 
 const ROLE_COLORS: Record<string, string> = {
   'user': '#94a3b8',
@@ -43,6 +44,7 @@ export function TaskDetail() {
   const [content, setContent] = useState('');
   const [mentions, setMentions] = useState<string[]>([]);
   const [showMentions, setShowMentions] = useState(false);
+  const [rightTab, setRightTab] = useState<'work-items' | 'control-plane'>('work-items');
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -217,18 +219,35 @@ export function TaskDetail() {
         </div>
       </div>
 
-      {/* Right: work items Kanban */}
+      {/* Right: work items and control-plane tabs */}
       <div className="w-80 p-4 overflow-auto">
-        <h2 className="text-sm font-bold text-slate-300 mb-3">Work Items</h2>
-        <div className="space-y-2">
-          {current.work_items.length === 0 ? (
-            <div className="text-slate-500 text-sm">暂无 WI</div>
-          ) : (
-            current.work_items
-              .sort((a, b) => a.sequence - b.sequence)
-              .map(wi => <WorkItemCard key={wi.id} wi={wi} />)
-          )}
+        <div className="mb-4 flex rounded bg-slate-900 p-1">
+          <button
+            className={`flex-1 rounded px-2 py-1.5 text-xs ${rightTab === 'work-items' ? 'bg-slate-700 text-white' : 'text-slate-400'}`}
+            onClick={() => setRightTab('work-items')}
+          >
+            Work Items
+          </button>
+          <button
+            className={`flex-1 rounded px-2 py-1.5 text-xs ${rightTab === 'control-plane' ? 'bg-slate-700 text-white' : 'text-slate-400'}`}
+            onClick={() => setRightTab('control-plane')}
+          >
+            Control Plane
+          </button>
         </div>
+        {rightTab === 'work-items' ? (
+          <div className="space-y-2">
+            {current.work_items.length === 0 ? (
+              <div className="text-slate-500 text-sm">暂无 WI</div>
+            ) : (
+              current.work_items
+                .sort((a, b) => a.sequence - b.sequence)
+                .map(wi => <WorkItemCard key={wi.id} wi={wi} />)
+            )}
+          </div>
+        ) : (
+          taskId && <ControlPlanePanel taskId={taskId} />
+        )}
       </div>
     </div>
   );

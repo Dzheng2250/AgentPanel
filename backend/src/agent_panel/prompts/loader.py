@@ -7,8 +7,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,6 +56,8 @@ class SnapshotContext:
             "recent_messages": self._format_recent(),
             "trigger_reason": self.trigger_reason or "",
             "trigger_message": self.trigger_message or {},
+            "trigger_message_content": (self.trigger_message or {}).get("content", ""),
+            "author": (self.trigger_message or {}).get("author_id", ""),
         }
         if self.extra:
             base.update(self.extra)
@@ -172,6 +174,9 @@ class PromptLoader:
         out = template
         for k, v in vars.items():
             out = out.replace("{{" + k + "}}", str(v))
+        unresolved = sorted(set(re.findall(r"\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", out)))
+        if unresolved:
+            raise ValueError(f"Unresolved prompt placeholders: {', '.join(unresolved)}")
         return out
 
     # ---------- 版本追踪（用于 reload 提示）----------
@@ -182,12 +187,14 @@ class PromptLoader:
         async with SessionLocal() as session:
             existing = await session.get(PromptVersion, template_path)
             if existing is None:
-                session.add(PromptVersion(
-                    template_path=template_path,
-                    content_hash=new_hash,
-                    content=content,
-                    version=1,
-                ))
+                session.add(
+                    PromptVersion(
+                        template_path=template_path,
+                        content_hash=new_hash,
+                        content=content,
+                        version=1,
+                    )
+                )
                 await session.commit()
                 return True
             if existing.content_hash != new_hash:

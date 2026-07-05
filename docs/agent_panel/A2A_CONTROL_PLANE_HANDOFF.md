@@ -1,0 +1,285 @@
+# A2A Control Plane 实施交接文档
+
+## 1. 交接范围
+
+本文覆盖当前工作区相对 `HEAD` 的全部未提交改动。核心目标是把原先由前端 `@角色`、旧 Router/Loop 和角色自行 handoff 驱动的流程，替换为可持久化、可恢复、可解释的 Coordinator 中心路由式 A2A Control Plane；同时完成 Provider 抽象、Claude Code RuntimeTool、Session 生命周期、前端诊断、日志和角色管理修复。
+
+本次改动尚未提交。建议提交前再次检查 `git status`，避免混入本地数据库、日志或个人配置。
+
+## 2. 设计演进与最终决策
+
+### 2.1 从直接唤醒到中心路由
+
+早期模型允许普通角色通过 handoff 直接唤醒另一个角色。这使角色必须理解组成员、Session 状态和调度约束，也让回复链、失败恢复和审计难以统一。
+
+最终采用严格 Hub-and-Spoke：
+
+```text
+用户/普通角色
+    → Coordinator（语义路由、转发内容）
+    → Control Plane（校验、持久化、派遣）
+    → 目标角色 Session
+    → Coordinator
+    → 原请求者、下一角色或用户
+```
+
+普通角色物理上只与 Coordinator 通信；`logical_from_id`、`logical_to_id`、`return_to_profile_id` 和 `in_reply_to_id` 保留逻辑上的角色间对话关系。Coordinator 不能直接操作 Session 或修改数据库，只提交 `RoutingProposal`；Control Plane 是唯一状态与副作用执行者。
+
+### 2.2 规则与模型的边界
+
+程序负责幂等、状态版本、目标合法性、Session busy、重试、协议修复、事务和 lease。Coordinator 负责“下一步找谁、转发什么、是否回复用户或结束任务”。普通角色的 routing hint 仅供 Coordinator 参考，不产生直接 WakeRequest。
+
+### 2.3 单路串行优先
+
+第一版一次决策最多派遣一个角色。每个任务串行推进，不实现并行 fan-out、join barrier、quorum 或多个 Coordinator。该限制降低了第一版的状态组合和恢复复杂度。
+
+## 3. 已实现架构
+
+```text
+FastAPI Task/Message API
+        ↓
+ControlPlaneService
+  - A2A 消息与 Run 创建
+  - 状态归约与决策校验
+  - 结果事务提交
+        ↓
+WakeRequest mailbox + SessionBinding
+        ↓
+Dispatcher
+  - lease / retry / crash recovery
+  - ContextSnapshot → Prompt
+  - RuntimeTool 注入
+        ↓
+AgentProvider Protocol
+        ↓
+ClaudeCodeProvider
+  - SDK Session create/resume
+  - Claude 事件标准化
+  - submit_turn_result MCP tool
+        ↓
+SessionOutput → Coordinator → 下一轮
+```
+
+主要实现目录：
+
+- `backend/src/agent_panel/control_plane/`：领域决策、服务和 Dispatcher。
+- `backend/src/agent_panel/db/control_plane_models.py`：控制面持久化模型。
+- `backend/src/agent_panel/api/control_plane.py`：诊断和人工处置 API。
+- `backend/src/agent_panel/backends/`：Provider 契约、Runtime 和 Claude Adapter。
+- `frontend/src/components/control-plane/`：控制面诊断 UI。
+
+## 4. 核心数据与状态
+
+### 4.1 权威实体
+
+- `task_workflows`：任务控制面状态、阶段、版本和最后进展。
+- `a2a_messages`：不可变路由信封及逻辑回复链。
+- `agent_runs` / `agent_run_messages`：角色承担的一轮目标及补充消息。
+- `session_bindings`：`(task_id, profile_id)` 到 Provider Session 的调度权威映射。
+- `wake_requests`：持久化 mailbox、lease、重试和 dead-letter 状态。
+- `session_outputs`：结构化结果、原始文本、校验状态、成本和耗时。
+- `dispatch_decisions` / `workflow_events` / `context_snapshots`：解释、回放和审计。
+- `artifacts`：commit、diff、报告等结果引用。
+
+### 4.2 Session 双表边界
+
+`session_bindings` 是 Control Plane 的路由权威；`agent_sessions` 是 Provider Session 账本和兼容查询来源。Dispatcher 在创建、恢复、成本更新和启动 reconciliation 时同步账本。两者不是两个独立调度源。
+
+启动后会把具有 `external_session_id` 的 binding 幂等补入 `agent_sessions`。当前数据库审计结果为：外键错误 0、孤立 WakeRequest 0、孤立 SessionOutput 0、孤立 Run/A2A Message 0。
+
+### 4.3 Task 结束与恢复
+
+`done`、`aborted`、`paused` 或失败状态只结束当前调度周期，不使 Task 永久不可写。用户发送新消息时：
+
+1. Task 恢复为 `in_progress`；
+2. Workflow 恢复为 `active/routing` 并递增版本；
+3. 创建新的用户 A2A message 和 Coordinator WakeRequest；
+4. 保留旧 Run、Output 和 Decision 作为审计历史；
+5. 复用原 `(task, profile)` SessionBinding。
+
+Claude 当前不支持可靠的运行中 cancel。若终止时 Provider Turn 正在运行，binding 保持 busy，直到旧调用返回后再释放；恢复请求先排队，避免同一 Session 并发执行。
+
+## 5. A2A 消息和结果协议
+
+普通角色提交：
+
+```json
+{
+  "state": "completed",
+  "summary": "简短摘要",
+  "outbound_message": "交给 Coordinator 转发的完整内容",
+  "routing_hint": {
+    "preferred_recipient_id": "可选",
+    "reason": "可选"
+  },
+  "artifacts": []
+}
+```
+
+Coordinator 提交：
+
+```json
+{
+  "state": "completed",
+  "summary": "路由摘要",
+  "routing_proposal": {
+    "action": "forward",
+    "target_profile_id": "writer",
+    "objective": "目标角色本轮唯一目标",
+    "forwarded_content": "实际转发内容",
+    "in_reply_to_message_id": "当前消息 ID",
+    "reason": "路由依据"
+  }
+}
+```
+
+`state` 描述当前 WakeRequest，不描述整个 Task。工具 schema 不再向模型暴露冗余 `final`，也不提供 `in_progress`；后端仍兼容旧输入并归一。Coordinator schema 强制非空 `routing_proposal`，普通角色 schema 强制非空 `outbound_message` 且禁止 routing proposal。缺少有效工具提交时在同一 Session 修复一次，再失败则记录 `protocol.invalid`。
+
+## 6. 上下文隔离
+
+Context Builder 已按角色裁剪：
+
+- Coordinator：当前路由信封、最多 20 条当前 conversation 路由历史、完整任务说明、Workflow 状态、活跃成员目录及能力简介。
+- 普通角色：当前 objective、当前 inbound message、任务 ID/标题、Workflow 版本和显式引用。
+
+普通角色不再接收完整面板历史、完整任务描述、组成员目录或 Control Plane 内部 lease/队列信息。Provider Session 本身保留该角色既有对话上下文；新 Prompt 只负责告知下一步请求和相关反馈。
+
+## 7. Provider 抽象与 Claude Code
+
+公共契约包括：
+
+- `ProviderCapabilities`
+- `SessionCreateRequest` / `ProviderSessionRef` / `TurnRequest`
+- `RuntimeEvent` / `RuntimeTool` / `TurnExecutionContext`
+- create、restore、run、cancel、close、rename 等 Session 能力
+
+Session title 已作为 Provider 能力抽象：
+
+- `ProviderCapabilities.session_titles`
+- `SessionCreateRequest.session_title`
+- `AgentProvider.rename_session()`
+- `AgentRuntimeService.rename_session()`
+
+Claude 新 Session 标题格式：
+
+```text
+EditBoard [{display_name}|{role}:{profile_id}] task:{task_id前8位}
+```
+
+Claude 本地 transcript 可能直到首个真实 Turn 才生成。Adapter 会先尝试命名，遇到 `FileNotFoundError` 后缓存请求，并在首个 `ResultMessage` 后重试；标题同时保存在 binding/session metadata。官方 Claude Code CLI 的 `/resume` picker 不展示 Agent SDK 创建的 Session，因此 title 主要服务 SDK session browser、日志和数据库检索；CLI 恢复仍应保留 `claude --resume <session-id>`。
+
+## 8. API、WebSocket 与前端
+
+新增控制面接口：
+
+- `GET /tasks/{id}/control-plane`
+- `GET /agent-runs/{id}`
+- `POST /agent-runs/{id}/messages`
+- `POST /wake-requests/{id}/retry`
+- `POST /wake-requests/{id}/cancel`
+- `POST /wake-requests/{id}/replay`
+
+旧 claim/commit/decision/summary 编排不再驱动流程，相关端点返回 `410 Gone`。普通 Task、Message、Agent API 保留。所有用户消息，包括显式 `@角色`，首先进入 Coordinator；mention 仅作为建议。
+
+TaskDetail 新增 Control Plane 页签，展示 Workflow、A2A 路由链、AgentRun、WakeRequest、结构化输出、Artifact 和校验错误，并支持 retry、cancel、replay 及 input-required 定向回复。WebSocket 增加 `control_plane_updated`；断线后通过 REST 快照恢复。
+
+日志读取和前端日志窗口已修复；日志目录忽略规则改为仅忽略仓库根 `/logs/`，避免误忽略前端源码目录。自定义角色删除路径也已修正并纳入当前前端/API 改动。
+
+## 9. Prompt 边界
+
+角色 Prompt 已删除 `query()`、裸 `resume=`、直接 interrupt、直接内部 API 调用和自行唤醒 Session 等虚假能力。统一约束为：
+
+- 角色只完成当前 objective；
+- 只能提交事实、outbound message、Artifact、routing hint 或 RoutingProposal；
+- 只有 Control Plane 能修改状态和唤醒 Session；
+- 每轮必须调用一次 `submit_turn_result`；
+- 模板渲染后残留 `{{...}}` 直接失败；
+- system prompt 只在新建 Provider Session 时注入；当前仅 `AgentProfile.system_prompt` 的哈希变化会触发新 Session，Markdown 模板变化不会自动轮换已有 Session。
+
+## 10. 测试与验证
+
+当前验证结果：
+
+- Ruff：通过。
+- mypy（Provider 与 Control Plane）：通过。
+- Pytest：`29 passed`。
+- Frontend TypeScript：`tsc --noEmit` 通过。
+- Vite production build：通过。
+- `git diff --check`：无 whitespace error，仅 Windows LF/CRLF 提示。
+
+测试覆盖领域决策、幂等、Coordinator proposal、普通角色回流、最小上下文、Task 恢复、不可取消 Turn 的并发保护、Session 账本 reconciliation、RuntimeTool schema、Claude MCP 映射、Provider runtime、API 和日志读取。
+
+可复现真实测试：
+
+```powershell
+cd backend
+.venv\Scripts\python.exe -m agent_panel.scripts.smoke_a2a `
+  --cwd "D:\path\to\workspace" `
+  --confirm-live
+```
+
+脚本使用临时 SQLite、UTC 时间和 run ID，不污染项目数据库，但会产生真实 Claude 调用费用。最近一次完整真实 A2A smoke 已成功完成 7 个串行步骤；本轮 Session title 改动只执行了模拟测试，没有额外真实调用。
+
+## 11. 能力边界与已知问题
+
+### P1：Provider 与执行能力
+
+- 只有 `claude-code` 可运行；Codex/OpenCode 仍是 unavailable skeleton。
+- Claude `cancel=false`，终止不能立刻杀死正在运行的 SDK Turn，只能阻止后续推进并等待返回。
+- 交互式工具权限审批未实现；只有 capability/type 预留和 `auth_required` 状态。
+- Session title 不会让 SDK Session 出现在 Claude Code `/resume` picker；旧 Session 也不自动批量补标题。
+
+### P1：调度能力
+
+- 仅单路串行，不支持并行派遣、广播、join barrier、quorum 或多个 Coordinator。
+- Coordinator 仍可能产生语义上不佳但 schema 合法的路由。程序会校验目标、回复链和循环，但无法证明内容质量。
+- 相同非法 proposal 修复一次；连续无效或循环路由会暂停并要求用户处置。
+- Watchdog 的长期停滞检测仍弱于设计目标，目前主要依赖 lease recovery、重试耗尽和显式循环保护。
+
+### P1：数据与部署
+
+- 当前按单进程、多协程运行；SQLite lease 结构为多 Worker 预留，但未做多进程/多机压力验证。
+- 数据库只有有限的 additive startup compatibility（新增列和 Session reconciliation），没有正式版本化 migration 工具。
+- `agent_sessions` 是账本投影，`session_bindings` 才是路由权威；后续代码不得反向从账本决定调度。
+- `_utcnow()` 仍使用 `datetime.utcnow()`，测试产生弃用警告，应单独迁移为 timezone-aware UTC。
+
+### P2：产品和可观测性
+
+- 前端没有自动化测试框架，当前依赖 TypeScript、build 和人工交互验收。
+- Control Plane API 暂未直接返回 `session_title`，虽然 metadata 已持久化；若要在 UI 一键复制恢复命令，需要补 API 字段和按钮。
+- Coordinator 全过程展示在主时间线，便于调试但信息密度高；后续可增加“业务视图/路由调试视图”切换。
+- 当前 conversation history 只按数量截断，没有 token budget、摘要或相关性检索。
+- 旧 `run_mvp.py` 等脚本仍描述旧 WorkItem 编排，不能作为新 Control Plane 的权威示例，应迁移或标记废弃。
+
+## 12. 后续建议优先级
+
+1. 增加数据库 schema version 和 Alembic/等价 migration，消除启动时手写 ALTER。
+2. 为 `workflow.stalled` 增加正式 Watchdog：无 open request、无 input wait、长时间无 state progress 时报警。
+3. 在 Control Plane API/UI 暴露 session title、session ID 和“复制 Claude resume 命令”。
+4. 实现 Provider cancellation/interrupt 的能力分支和交互式审批闭环。
+5. 增加 parallel dispatch + barrier 数据模型后再开放并行，不要在现有单动作 Decision 上打补丁。
+6. 引入前端测试，至少覆盖 task resume、控制面刷新和人工 retry/cancel/replay。
+7. 清理旧 Router/Loop、旧脚本和失效 Prompt 文档，避免两套架构继续并存。
+8. 接入 Codex/OpenCode 时先通过同一 Provider contract test，再标记为 available。
+
+## 13. 建议 Git Commit Message
+
+```text
+feat(a2a): implement durable coordinator-routed control plane
+
+- persist workflows, A2A messages, agent runs, wake requests, outputs,
+  decisions, artifacts, context snapshots, and session bindings
+- route all user and role traffic through coordinator proposals
+- add leased dispatch, retries, crash recovery, task resume, and session
+  ledger reconciliation
+- introduce provider runtime tools, role-specific result schemas, and
+  Claude session titles
+- add control-plane REST/WS diagnostics, manual recovery UI, logging
+  fixes, smoke tests, and architecture documentation
+
+BREAKING CHANGE: legacy claim/commit/decision/summary orchestration no
+longer drives execution; session_bindings is now the routing authority
+and legacy workflow endpoints return 410 Gone.
+```
+
+如果要求严格的一次提交，该 message 能覆盖当前变更。更理想的历史应拆成 `feat(a2a)`、`refactor(provider)`、`fix(ui)`、`docs(a2a)` 四个提交，但当前文件交叉较多，拆分前必须逐组运行测试，不能仅按目录机械切分。

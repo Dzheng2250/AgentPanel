@@ -8,9 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_panel.db.repo import TaskRepo, WorkItemRepo
-from agent_panel.db.session import SessionLocal, session_scope
-from agent_panel.orchestration.loop import OrchestrationLoop
+from agent_panel.control_plane.service import ControlPlaneService
+from agent_panel.db.repo import TaskRepo
+from agent_panel.db.session import SessionLocal
 
 router = APIRouter()
 
@@ -37,7 +37,7 @@ class TaskOut(BaseModel):
     config: dict[str, Any]
 
     @classmethod
-    def from_orm(cls, t) -> "TaskOut":
+    def from_orm(cls, t) -> TaskOut:
         import json
 
         return cls(
@@ -61,18 +61,19 @@ async def get_session() -> AsyncSession:
 
 
 # 这些会被 main.py 注入
-_loop: OrchestrationLoop | None = None
+_control_plane: ControlPlaneService | None = None
 
 
-def set_loop(loop: OrchestrationLoop) -> None:
-    global _loop
-    _loop = loop
+def set_control_plane(service: ControlPlaneService) -> None:
+    global _control_plane
+    _control_plane = service
 
 
 @router.post("", response_model=TaskOut, status_code=201)
 async def create_task(body: TaskCreate, session: AsyncSession = Depends(get_session)):
     import json
     from pathlib import Path
+
     from fastapi import HTTPException
 
     # 校验 workspace_path 必须存在 —— 否则 agent session 会写到错的目录
@@ -80,8 +81,7 @@ async def create_task(body: TaskCreate, session: AsyncSession = Depends(get_sess
     if not Path(body.workspace_path).is_dir():
         raise HTTPException(
             status_code=400,
-            detail=f"workspace_path does not exist or is not a directory: "
-                   f"{body.workspace_path!r}",
+            detail=f"workspace_path does not exist or is not a directory: {body.workspace_path!r}",
         )
 
     repo = TaskRepo(session)
@@ -92,12 +92,9 @@ async def create_task(body: TaskCreate, session: AsyncSession = Depends(get_sess
         group_id=body.group_id,
         config_json=json.dumps(body.config),
     )
+    if _control_plane:
+        await _control_plane.bootstrap_task(task.id, session=session)
     await session.commit()
-
-    # 触发 coordinator 启动 aligning（fire-and-forget，不阻塞 API 返回）
-    if _loop:
-        import asyncio
-        asyncio.create_task(_loop.start_new_task(task.id))
 
     return TaskOut.from_orm(task)
 
@@ -128,14 +125,13 @@ async def get_task_full(task_id: str, session: AsyncSession = Depends(get_sessio
     import json
 
     task_repo = TaskRepo(session)
-    wi_repo = WorkItemRepo(session)
-
     task = await task_repo.with_work_items(task_id)
     if task is None:
         raise HTTPException(404, "task not found")
 
     msg_repo_instance = None
     from agent_panel.db.repo import MessageRepo
+
     msg_repo_instance = MessageRepo(session)
     msgs = await msg_repo_instance.list_for_task(task_id, limit=200)
 
@@ -182,6 +178,8 @@ async def abort_task(task_id: str, session: AsyncSession = Depends(get_session))
         raise HTTPException(404, "task not found")
     await repo.update_status(task_id, "aborted")
     await session.commit()
+    if _control_plane:
+        await _control_plane.cancel_task(task_id)
 
 
 @router.delete("/{task_id}", status_code=204)

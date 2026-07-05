@@ -19,7 +19,9 @@ from agent_panel.backends.types import (
     ProviderSessionRef,
     RuntimeEvent,
     RuntimeResponse,
+    RuntimeTool,
     SessionCreateRequest,
+    TurnExecutionContext,
     TurnRequest,
 )
 
@@ -44,7 +46,9 @@ __all__ = [
     "ProviderSessionRef",
     "RuntimeEvent",
     "RuntimeResponse",
+    "RuntimeTool",
     "SessionCreateRequest",
+    "TurnExecutionContext",
     "TurnRequest",
     "available_backends",
     "available_providers",

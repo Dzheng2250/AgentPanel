@@ -13,6 +13,7 @@ class FakeLiveProvider:
 
     def __init__(self):
         self.turn = 0
+        self.closed = False
 
     def capabilities(self):
         return ProviderCapabilities()
@@ -43,6 +44,9 @@ class FakeLiveProvider:
             },
         )
 
+    async def close_session(self, session):
+        self.closed = True
+
 
 @pytest.mark.asyncio
 async def test_live_smoke_contract_without_real_provider(monkeypatch, tmp_path: Path):
@@ -65,3 +69,4 @@ async def test_live_smoke_contract_without_real_provider(monkeypatch, tmp_path: 
     assert report["ok"] is True
     assert report["session_id"] == "session-1"
     assert report["total_cost_usd"] == pytest.approx(0.02)
+    assert provider.closed is True

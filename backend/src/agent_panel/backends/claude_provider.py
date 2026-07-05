@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from typing import Any
 
 from agent_panel.backends.types import (
     PermissionPolicy,
@@ -13,9 +16,12 @@ from agent_panel.backends.types import (
     ProviderError,
     ProviderSessionRef,
     RuntimeEvent,
+    RuntimeTool,
     SessionCreateRequest,
     TurnRequest,
 )
+
+log = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -28,17 +34,15 @@ def _check_policy(policy: PermissionPolicy) -> None:
 
 
 class ClaudeCodeProvider:
-    """Claude Code SDK 适配器。
-
-    **关键优化**：缓存 `ClaudeSDKClient` 按 `external_id`。原本每次 wake 都
-    `connect()` + `disconnect()`（每次都 spawn 一次 Claude CLI 子进程），现在
-    同一个 session 跨 wake 复用 client；只在 `close_session` 时 disconnect。
-    """
+    """Claude Agent SDK adapter with cached clients and in-process MCP tools."""
 
     name = "claude-code"
 
     def __init__(self) -> None:
-        self._clients: dict[str, "ClaudeSDKClient"] = {}
+        self._clients: dict[str, Any] = {}
+        self._tool_scopes: dict[str, dict[str, Any]] = {}
+        self._pending_titles: dict[str, tuple[str, str]] = {}
+        self._titled_sessions: set[str] = set()
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -48,6 +52,8 @@ class ClaudeCodeProvider:
             tool_events=True,
             interactive_approval=False,
             usage_reporting=True,
+            runtime_tools=True,
+            session_titles=True,
         )
 
     async def health_check(self) -> bool:
@@ -58,6 +64,37 @@ class ClaudeCodeProvider:
         except ImportError:
             return False
 
+    def _build_sdk_tools(self, runtime_tools: tuple[RuntimeTool, ...], scope: dict[str, Any]):
+        if not runtime_tools:
+            return {}, []
+        from claude_agent_sdk import create_sdk_mcp_server, tool
+
+        wrapped = []
+        for runtime_tool in runtime_tools:
+
+            async def invoke(args, *, _name=runtime_tool.name):
+                context = scope.get("context")
+                current = scope.get("tools", {}).get(_name)
+                if context is None or current is None:
+                    result = {"accepted": False, "error": "no_active_wake_request"}
+                else:
+                    try:
+                        result = await current.handler(args, context)
+                    except Exception as exc:
+                        result = {"accepted": False, "error": str(exc)}
+                scope.setdefault("submissions", []).append(result)
+                return {
+                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                    "is_error": not bool(result.get("accepted")),
+                }
+
+            wrapped.append(
+                tool(runtime_tool.name, runtime_tool.description, runtime_tool.input_schema)(invoke)
+            )
+        server = create_sdk_mcp_server(name="editboard", version="1.0.0", tools=wrapped)
+        allowed = [f"mcp__editboard__{item.name}" for item in runtime_tools]
+        return {"editboard": server}, allowed
+
     async def _get_or_create_client(
         self,
         *,
@@ -67,98 +104,138 @@ class ClaudeCodeProvider:
         max_turns: int,
         system_prompt,
         resume_sid: str | None = None,
+        new_session_id: str | None = None,
+        runtime_tools: tuple[RuntimeTool, ...] = (),
     ):
-        """Reuse cached client if present; otherwise build + connect + cache.
-
-        `cache_key` 让 `create_session` 可以先用占位 UUID（真 sid 要等首次
-        `query(" ")` 拿到），`run_turn` 再用真 sid 命中缓存。
-        """
         existing = self._clients.get(cache_key)
         if existing is not None:
             return existing
 
         from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 
-        options_kwargs: dict = {
+        scope: dict[str, Any] = {
+            "context": None,
+            "tools": {item.name: item for item in runtime_tools},
+            "submissions": [],
+        }
+        mcp_servers, allowed_tools = self._build_sdk_tools(runtime_tools, scope)
+        options_kwargs: dict[str, Any] = {
             "cwd": cwd,
             "model": model,
             "max_turns": max_turns,
             "system_prompt": system_prompt,
         }
+        if mcp_servers:
+            options_kwargs["mcp_servers"] = mcp_servers
+            options_kwargs["allowed_tools"] = allowed_tools
         if resume_sid:
             options_kwargs["resume"] = resume_sid
-
+        elif new_session_id:
+            options_kwargs["session_id"] = new_session_id
         client = ClaudeSDKClient(options=ClaudeAgentOptions(**options_kwargs))
         await client.connect()
         self._clients[cache_key] = client
+        self._tool_scopes[cache_key] = scope
         return client
 
     def _rekey(self, old_key: str, new_key: str) -> None:
-        """Re-key cached client (after first query reveals real session id)."""
         client = self._clients.pop(old_key, None)
+        scope = self._tool_scopes.pop(old_key, None)
         if client is not None:
             self._clients[new_key] = client
+        if scope is not None:
+            self._tool_scopes[new_key] = scope
+
+    def _try_rename_session(self, session_id: str, title: str, cwd: str) -> bool:
+        """Write a Claude transcript title; defer when the transcript does not exist yet."""
+        try:
+            from claude_agent_sdk import rename_session
+
+            rename_session(session_id, title, directory=cwd)
+            self._pending_titles.pop(session_id, None)
+            self._titled_sessions.add(session_id)
+            return True
+        except FileNotFoundError as exc:
+            self._pending_titles[session_id] = (title, cwd)
+            log.debug("Claude session title deferred for %s: %s", session_id, exc)
+            return False
+        except Exception as exc:
+            raise ProviderError(
+                "session_title_failed", f"Could not rename Claude session {session_id}: {exc}"
+            ) from exc
 
     async def create_session(self, request: SessionCreateRequest) -> ProviderSessionRef:
-        _check_policy(request.permission_policy)
-        from claude_agent_sdk import ResultMessage
+        """Prepare a new SDK session without consuming a bootstrap model turn.
 
+        ClaudeAgentOptions.session_id lets the host choose the UUID up front. The
+        first real WakeRequest creates the provider history. This avoids treating
+        max-turn termination from an artificial blank prompt as session failure.
+        """
+        _check_policy(request.permission_policy)
         system_prompt = (
             {"type": "preset", "preset": "claude_code", "append": request.system_instruction}
             if request.system_instruction_mode == "append_default"
             else request.system_instruction
         )
         model = request.provider_options.get("model", "MiniMax-M3")
-        # 占位 UUID —— Claude 真实 sid 要等首次 `query(" ")` 后才回
-        placeholder_sid = str(uuid.uuid4())
-        client = await self._get_or_create_client(
-            cache_key=placeholder_sid,
+        session_id = str(uuid.uuid4())
+        await self._get_or_create_client(
+            cache_key=session_id,
             cwd=request.cwd,
             model=model,
-            max_turns=1,
+            max_turns=int(request.provider_options.get("max_turns", 50)),
             system_prompt=system_prompt,
+            new_session_id=session_id,
+            runtime_tools=request.runtime_tools,
         )
-        sid = None
-        try:
-            await client.query(" ")
-            async for msg in client.receive_response():
-                if isinstance(msg, ResultMessage):
-                    if msg.is_error:
-                        raise ProviderError(
-                            "provider_error",
-                            f"Claude bootstrap failed: {msg.errors}",
-                            retryable=True,
-                        )
-                    sid = msg.session_id
-                    break
-        except ProviderError:
-            self._clients.pop(placeholder_sid, None)
-            raise
-        except Exception as exc:
-            self._clients.pop(placeholder_sid, None)
+        if request.session_title:
+            self._try_rename_session(session_id, request.session_title, request.cwd)
+        metadata = {"model": model}
+        if request.session_title:
+            metadata["session_title"] = request.session_title
+        return ProviderSessionRef(
+            self.name,
+            session_id,
+            request.profile_id,
+            request.cwd,
+            metadata,
+        )
+
+    async def rename_session(self, session: ProviderSessionRef, title: str) -> ProviderSessionRef:
+        if session.provider != self.name:
             raise ProviderError(
-                "provider_unavailable", f"Claude bootstrap failed: {exc}", retryable=True
-            ) from exc
-        if not sid:
-            self._clients.pop(placeholder_sid, None)
-            raise ProviderError(
-                "session_not_found", "Claude did not return a session id", retryable=True
+                "session_provider_mismatch", f"Cannot rename {session.provider} with {self.name}"
             )
-        # 把缓存条目从占位 key 重写到真 sid
-        self._rekey(placeholder_sid, sid)
-        return ProviderSessionRef(self.name, sid, request.profile_id, request.cwd, {"model": model})
+        if not self._try_rename_session(session.external_id, title, session.cwd):
+            raise ProviderError(
+                "session_not_found",
+                f"Claude transcript is not available yet for session {session.external_id}",
+                retryable=True,
+            )
+        return ProviderSessionRef(
+            provider=session.provider,
+            external_id=session.external_id,
+            profile_id=session.profile_id,
+            cwd=session.cwd,
+            metadata={**session.metadata, "session_title": title.strip()},
+        )
 
     async def restore_session(self, session: ProviderSessionRef) -> ProviderSessionRef:
         if session.provider != self.name:
             raise ProviderError(
                 "session_provider_mismatch", f"Cannot restore {session.provider} with {self.name}"
             )
+        title = session.metadata.get("session_title")
+        if title and session.external_id not in self._titled_sessions:
+            self._try_rename_session(session.external_id, str(title), session.cwd)
         return session
 
     async def run_turn(
         self, session: ProviderSessionRef, request: TurnRequest
     ) -> AsyncIterator[RuntimeEvent]:
         _check_policy(request.permission_policy)
+        if request.runtime_tools and request.execution_context is None:
+            raise ProviderError("invalid_request", "runtime tools require execution_context")
         from claude_agent_sdk import (
             AssistantMessage,
             ResultMessage,
@@ -167,21 +244,23 @@ class ClaudeCodeProvider:
             ToolUseBlock,
         )
 
-        model = request.provider_options.get(
-            "model", session.metadata.get("model", "MiniMax-M3")
-        )
-        # 复用缓存的 client（同一 session 跨 wake 不再 connect/disconnect）
+        model = request.provider_options.get("model", session.metadata.get("model", "MiniMax-M3"))
         client = await self._get_or_create_client(
             cache_key=session.external_id,
             cwd=session.cwd,
             model=model,
-            max_turns=request.max_turns or 1,
+            max_turns=request.max_turns or 50,
             system_prompt=None,
             resume_sid=session.external_id,
+            runtime_tools=request.runtime_tools,
         )
+        scope = self._tool_scopes[session.external_id]
+        scope["context"] = request.execution_context
+        scope["tools"] = {item.name: item for item in request.runtime_tools}
+        scope["submissions"] = []
+        emitted_submissions = 0
         try:
             await client.query(request.prompt)
-            # 一个 turn 内一个 timestamp 即可（不再每个 block 都 _now_iso）
             ts = _now_iso()
             async for msg in client.receive_response():
                 if isinstance(msg, AssistantMessage):
@@ -204,7 +283,21 @@ class ClaudeCodeProvider:
                                 },
                                 ts,
                             )
+                    while emitted_submissions < len(scope["submissions"]):
+                        submission = scope["submissions"][emitted_submissions]
+                        emitted_submissions += 1
+                        yield RuntimeEvent("result_submitted", submission, ts)
                 elif isinstance(msg, ResultMessage):
+                    pending_title = self._pending_titles.get(session.external_id)
+                    if pending_title is not None:
+                        try:
+                            self._try_rename_session(session.external_id, *pending_title)
+                        except ProviderError:
+                            log.warning("Failed to apply Claude session title", exc_info=True)
+                    while emitted_submissions < len(scope["submissions"]):
+                        submission = scope["submissions"][emitted_submissions]
+                        emitted_submissions += 1
+                        yield RuntimeEvent("result_submitted", submission, ts)
                     data = {
                         "subtype": msg.subtype,
                         "duration_ms": msg.duration_ms,
@@ -218,16 +311,16 @@ class ClaudeCodeProvider:
                     }
                     if msg.usage:
                         yield RuntimeEvent("usage", msg.usage, ts)
-                    yield RuntimeEvent(
-                        "failed" if msg.is_error else "completed", data, ts
-                    )
+                    yield RuntimeEvent("failed" if msg.is_error else "completed", data, ts)
         except Exception as exc:
             yield RuntimeEvent(
                 "failed",
                 {"is_error": True, "errors": [str(exc)], "session_id": session.external_id},
                 _now_iso(),
             )
-        # 注意：不在 finally 里 disconnect —— 让 client 跨 wake 复用
+        finally:
+            scope["context"] = None
+            scope["tools"] = {}
 
     async def cancel_turn(self, session: ProviderSessionRef) -> None:
         raise ProviderError(
@@ -235,20 +328,24 @@ class ClaudeCodeProvider:
         )
 
     async def close_session(self, session: ProviderSessionRef) -> None:
-        """Disconnect and evict the cached client for this session."""
         client = self._clients.pop(session.external_id, None)
+        self._tool_scopes.pop(session.external_id, None)
+        self._pending_titles.pop(session.external_id, None)
+        self._titled_sessions.discard(session.external_id)
         if client is not None:
             with contextlib.suppress(Exception):
                 await client.disconnect()
-        return None
+
+    async def close_all(self) -> None:
+        for key, client in list(self._clients.items()):
+            with contextlib.suppress(Exception):
+                await client.disconnect()
+            self._clients.pop(key, None)
+            self._tool_scopes.pop(key, None)
+            self._pending_titles.pop(key, None)
+            self._titled_sessions.discard(key)
 
     async def list_sessions(
-        self,
-        *,
-        task_id: str | None = None,
-        profile_id: str | None = None,
+        self, *, task_id: str | None = None, profile_id: str | None = None
     ) -> list[ProviderSessionRef]:
-        """Provider-local view: empty by default — sessions are owned by the
-        runtime layer (which queries our own DB). Subclasses with their own
-        session store may override."""
         return []

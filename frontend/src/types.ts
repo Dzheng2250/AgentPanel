@@ -110,3 +110,69 @@ export interface HealthInfo {
   claude_exe_count: number;
   total_cost_usd: number;
 }
+export interface AgentRunView {
+  id: string;
+  profile_id: string;
+  state: string;
+  objective: string;
+  status_reason?: string;
+  state_version: number;
+  reference_agent_run_id?: string;
+  inbound_message_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WakeRequestView {
+  id: string;
+  agent_run_id: string;
+  binding_id: string;
+  decision_id: string;
+  route_message_id?: string;
+  status: string;
+  attempt: number;
+  max_attempts: number;
+  repair_count: number;
+  lease_owner?: string;
+  lease_until?: string;
+  last_error?: Record<string, any>;
+  created_at: string;
+}
+
+export interface A2AMessageView {
+  id: string;
+  conversation_id: string;
+  author_id: string;
+  logical_from_id: string;
+  logical_to_id: string;
+  routed_by_id: string;
+  source_run_id?: string;
+  source_output_id?: string;
+  in_reply_to_id?: string;
+  return_to_profile_id?: string;
+  kind: string;
+  content: string;
+  context_refs: string[];
+  status: string;
+  created_at: string;
+}
+export interface ControlPlaneView {
+  workflow: {
+    task_id: string; status: string; phase: string;
+    state_version: number; last_progress_at: string;
+  };
+  session_bindings: Array<Record<string, any>>;
+  agent_runs: AgentRunView[];
+  wake_requests: WakeRequestView[];
+  outputs: Array<{
+    id: string; protocol_status: string; result?: Record<string, any>;
+    raw_text: string; cost_usd: number; duration_ms: number;
+  }>;
+  artifacts: Array<{
+    id: string; artifact_type: string; name: string; description: string;
+    data: Record<string, any>;
+  }>;
+  decisions: Array<Record<string, any>>;
+  a2a_messages: A2AMessageView[];
+  events: Array<Record<string, any>>;
+}

@@ -28,6 +28,10 @@ class AgentProvider(Protocol):
 
     async def restore_session(self, session: ProviderSessionRef) -> ProviderSessionRef: ...
 
+    async def rename_session(
+        self, session: ProviderSessionRef, title: str
+    ) -> ProviderSessionRef: ...
+
     def run_turn(
         self,
         session: ProviderSessionRef,

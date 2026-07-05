@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ RuntimeEventType = Literal[
     "tool_finished",
     "usage",
     "approval_requested",
+    "result_submitted",
     "completed",
     "failed",
 ]
@@ -29,6 +31,8 @@ class ProviderCapabilities:
     tool_events: bool = False
     interactive_approval: bool = False
     usage_reporting: bool = False
+    runtime_tools: bool = False
+    session_titles: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,11 +47,13 @@ class PermissionPolicy:
 class SessionCreateRequest:
     profile_id: str
     cwd: str
-    task_id: str  # Required: every session is bound to a task (REQUIREMENTS §2.1)
+    task_id: str
+    session_title: str | None = None
     system_instruction: str = ""
     system_instruction_mode: SystemInstructionMode = "append_default"
     permission_policy: PermissionPolicy = field(default_factory=PermissionPolicy)
     provider_options: dict[str, Any] = field(default_factory=dict)
+    runtime_tools: tuple[RuntimeTool, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -65,11 +71,38 @@ class ProviderSessionRef:
 
 
 @dataclass(frozen=True)
+class TurnExecutionContext:
+    """Trusted control-plane identity for one provider turn."""
+
+    task_id: str
+    agent_run_id: str
+    wake_request_id: str
+    session_binding_id: str
+    profile_id: str
+    state_version: int
+
+
+RuntimeToolHandler = Callable[[dict[str, Any], TurnExecutionContext], Awaitable[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class RuntimeTool:
+    """Provider-neutral tool definition executed by the host application."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    handler: RuntimeToolHandler
+
+
+@dataclass(frozen=True)
 class TurnRequest:
     prompt: str
     permission_policy: PermissionPolicy = field(default_factory=PermissionPolicy)
     max_turns: int | None = None
     provider_options: dict[str, Any] = field(default_factory=dict)
+    runtime_tools: tuple[RuntimeTool, ...] = ()
+    execution_context: TurnExecutionContext | None = None
 
 
 @dataclass(frozen=True)

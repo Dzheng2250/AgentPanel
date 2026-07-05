@@ -63,7 +63,11 @@ async def collect_turn(provider, session, prompt: str) -> TurnResult:
 
 
 async def run_smoke(
-    *, provider_name: str, cwd: Path, token: str, model: str | None = None,
+    *,
+    provider_name: str,
+    cwd: Path,
+    token: str,
+    model: str | None = None,
 ) -> dict[str, Any]:
     started_at = datetime.now(UTC).isoformat()
     run_id = str(uuid4())
@@ -76,17 +80,19 @@ async def run_smoke(
         )
 
     provider_options = {"model": model} if model else {}
-    session = await provider.create_session(SessionCreateRequest(
-        profile_id="provider-smoke-test",
-        cwd=str(cwd),
-        task_id=f"smoke-{run_id}",
-        system_instruction=(
-            "You are running a provider integration smoke test. "
-            "Do not use tools and do not modify files. Reply exactly as requested. "
-            f"Smoke run ID: {run_id}. Started at: {started_at}."
-        ),
-        provider_options=provider_options,
-    ))
+    session = await provider.create_session(
+        SessionCreateRequest(
+            profile_id="provider-smoke-test",
+            cwd=str(cwd),
+            task_id=f"smoke-{run_id}",
+            system_instruction=(
+                "You are running a provider integration smoke test. "
+                "Do not use tools and do not modify files. Reply exactly as requested. "
+                f"Smoke run ID: {run_id}. Started at: {started_at}."
+            ),
+            provider_options=provider_options,
+        )
+    )
     first = await collect_turn(
         provider,
         session,
@@ -115,7 +121,7 @@ async def run_smoke(
     if second.text != token:
         errors.append(f"second turn expected {token!r}, got {second.text!r}")
 
-    return {
+    report = {
         "ok": not errors,
         "run_id": run_id,
         "started_at": started_at,
@@ -128,6 +134,8 @@ async def run_smoke(
         "total_cost_usd": first.cost_usd + second.cost_usd,
         "errors": errors,
     }
+    await provider.close_session(session)
+    return report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -157,12 +165,14 @@ def main() -> int:
         raise SystemExit(f"--cwd is not a directory: {cwd}")
 
     try:
-        report = asyncio.run(run_smoke(
-            provider_name=args.provider,
-            cwd=cwd,
-            token=args.token,
-            model=args.model,
-        ))
+        report = asyncio.run(
+            run_smoke(
+                provider_name=args.provider,
+                cwd=cwd,
+                token=args.token,
+                model=args.model,
+            )
+        )
     except ProviderError as exc:
         report = {
             "ok": False,

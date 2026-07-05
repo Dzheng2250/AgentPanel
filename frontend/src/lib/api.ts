@@ -1,7 +1,7 @@
 // REST API client
 
 import type {
-  Task, WorkItem, Message, AgentProfile, AgentGroup, HealthInfo,
+  Task, WorkItem, Message, AgentProfile, AgentGroup, HealthInfo, ControlPlaneView,
 } from '../types';
 
 const BASE = '/api';
@@ -93,6 +93,21 @@ export const api = {
     }),
   removeGroupMember: (groupId: string, agentId: string) =>
     request<void>(`/agents/groups/${groupId}/members/${agentId}`, { method: 'DELETE' }),
+
+  // A2A Control Plane
+  getControlPlane: (taskId: string) =>
+    request<ControlPlaneView>(`/tasks/${taskId}/control-plane`),
+  getAgentRun: (runId: string) => request<Record<string, any>>(`/agent-runs/${runId}`),
+  replyToAgentRun: (runId: string, content: string) =>
+    request<{ wake_request_id: string }>(`/agent-runs/${runId}/messages`, {
+      method: 'POST', body: JSON.stringify({ content }),
+    }),
+  retryWakeRequest: (requestId: string) =>
+    request<Record<string, any>>(`/wake-requests/${requestId}/retry`, { method: 'POST' }),
+  cancelWakeRequest: (requestId: string) =>
+    request<Record<string, any>>(`/wake-requests/${requestId}/cancel`, { method: 'POST' }),
+  replayWakeRequest: (requestId: string) =>
+    request<Record<string, any>>(`/wake-requests/${requestId}/replay`, { method: 'POST' }),
 
   // Logs
   getLogs: (maxLines = 200, level?: string) => {

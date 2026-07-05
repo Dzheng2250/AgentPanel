@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_panel.db.models import AgentProfile, AgentSession
@@ -49,6 +49,7 @@ class AgentRepo:
             existing.color = color
             existing.description = description
             from agent_panel.db.models import _utcnow
+
             existing.updated_at = _utcnow()
             await self.session.flush()
             return existing
@@ -77,9 +78,15 @@ class AgentRepo:
         return await self.session.get(AgentProfile, profile_id)
 
     async def list_profiles(
-        self, *, role: str | None = None, builtin_only: bool = False,
+        self,
+        *,
+        role: str | None = None,
+        builtin_only: bool = False,
+        include_inactive: bool = False,
     ) -> Sequence[AgentProfile]:
         stmt = select(AgentProfile).order_by(AgentProfile.is_builtin.desc(), AgentProfile.id)
+        if not include_inactive:
+            stmt = stmt.where(AgentProfile.is_active.is_(True))
         if role:
             stmt = stmt.where(AgentProfile.role == role)
         if builtin_only:
@@ -90,7 +97,16 @@ class AgentRepo:
     async def delete_profile(self, profile_id: str) -> bool:
         profile = await self.session.get(AgentProfile, profile_id)
         if profile and not profile.is_builtin:
-            await self.session.delete(profile)
+            # Preserve control-plane history while making the profile unavailable.
+            from agent_panel.db.models import AgentGroupMembership, _utcnow
+
+            await self.session.execute(
+                delete(AgentGroupMembership).where(
+                    AgentGroupMembership.agent_profile_id == profile_id
+                )
+            )
+            profile.is_active = False
+            profile.updated_at = _utcnow()
             await self.session.flush()
             return True
         return False
@@ -110,6 +126,7 @@ class AgentRepo:
         sess = existing.scalar_one_or_none()
         if sess:
             from agent_panel.db.models import _utcnow
+
             sess.last_active_at = _utcnow()
             sess.is_active = True
             if task_id:
@@ -129,13 +146,20 @@ class AgentRepo:
         return s
 
     async def add_session_cost(
-        self, session_id: str, *, cost_usd: float,
-        input_tokens: int = 0, output_tokens: int = 0,
+        self,
+        session_id: str,
+        *,
+        cost_usd: float,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
     ) -> None:
         from agent_panel.db.models import _utcnow
-        sess = (await self.session.execute(
-            select(AgentSession).where(AgentSession.session_id == session_id)
-        )).scalar_one_or_none()
+
+        sess = (
+            await self.session.execute(
+                select(AgentSession).where(AgentSession.session_id == session_id)
+            )
+        ).scalar_one_or_none()
         if sess:
             sess.total_cost_usd = (sess.total_cost_usd or 0.0) + cost_usd
             sess.total_input_tokens += input_tokens

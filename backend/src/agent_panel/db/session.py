@@ -17,7 +17,6 @@ from sqlalchemy.ext.asyncio import (
 
 from agent_panel.config import settings
 
-
 # 引擎：单例
 engine = create_async_engine(
     f"sqlite+aiosqlite:///{settings.db_path}",
@@ -44,10 +43,30 @@ SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 async def init_db() -> None:
     """创建所有表。幂等。"""
-    from agent_panel.db.models import Base  # 避免循环
+    import agent_panel.db.control_plane_models  # noqa: F401
+    from agent_panel.db.models import Base  # avoid cycle
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Lightweight compatibility for pre-v2 local SQLite databases.
+        run_columns = {
+            row[1] for row in (await conn.exec_driver_sql("PRAGMA table_info(agent_runs)")).all()
+        }
+        if "inbound_message_id" not in run_columns:
+            await conn.exec_driver_sql("ALTER TABLE agent_runs ADD COLUMN inbound_message_id TEXT")
+            await conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_agent_runs_inbound_message_id "
+                "ON agent_runs (inbound_message_id)"
+            )
+        request_columns = {
+            row[1] for row in (await conn.exec_driver_sql("PRAGMA table_info(wake_requests)")).all()
+        }
+        if "route_message_id" not in request_columns:
+            await conn.exec_driver_sql("ALTER TABLE wake_requests ADD COLUMN route_message_id TEXT")
+            await conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_wake_requests_route_message_id "
+                "ON wake_requests (route_message_id)"
+            )
 
 
 @asynccontextmanager

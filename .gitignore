@@ -44,7 +44,7 @@ data/*.db-wal
 data/*.db-shm
 
 # Project: logs
-logs/
+/logs/
 *.log
 
 # Project: agent session artifacts
@@ -55,6 +55,7 @@ src-tauri/target/
 
 # Node
 node_modules/
+*.tsbuildinfo
 dist/
 *.local
 .pnpm-store/
@@ -67,3 +68,5 @@ frontend/.vite/
 .claude/
 backend/src/data/
 todo
+
+debug

@@ -6,6 +6,8 @@ import type { Message, WorkItem } from '../types';
 export function useWebSocket() {
   const applyMessage = useTaskStore(s => s.applyMessage);
   const applyStatus = useTaskStore(s => s.applyWorkItemStatus);
+  const currentTaskId = useTaskStore(s => s.current?.task.id);
+  const fetchOne = useTaskStore(s => s.fetchOne);
 
   useEffect(() => {
     wsClient.start();
@@ -23,6 +25,12 @@ export function useWebSocket() {
             // could re-fetch
           }
           break;
+        case 'control_plane_updated':
+          window.dispatchEvent(new CustomEvent('control-plane-updated', { detail: msg }));
+          if (msg.task_id && msg.task_id === currentTaskId) {
+            void fetchOne(msg.task_id);
+          }
+          break;
         case 'writer_changed':
           // 后面 AgentCard 监听
           break;
@@ -32,5 +40,5 @@ export function useWebSocket() {
       unsub();
       // 不要 stop，单例
     };
-  }, [applyMessage, applyStatus]);
+  }, [applyMessage, applyStatus, currentTaskId, fetchOne]);
 }

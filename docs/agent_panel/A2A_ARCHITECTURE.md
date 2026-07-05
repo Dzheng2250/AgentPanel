@@ -347,3 +347,21 @@ Domain 不依赖 FastAPI、SQLAlchemy、WebSocket、Provider SDK 或官方 A2A S
 - AgentDescriptor 在派遣前参与能力校验。
 - 后端重启、重复输出、busy session 和 stale output 都不会丢失或重复推进。
 - UI 能解释当前状态、运行者、等待对象、Artifact 和最近一次派遣原因。
+
+## Implemented v1 boundary
+
+The backend now uses `ControlPlaneService` plus a durable `Dispatcher`. New Tasks bootstrap a
+Coordinator AgentRun; message mentions and handoffs create persisted WakeRequests. Provider network
+calls occur after lease commit. v1 dispatches one target at a time and intentionally omits join
+barriers and quorum. The former `OrchestrationLoop` is no longer wired into application startup.
+
+## Lifecycle, Context, and Session Ledger
+
+A terminal task status closes one dispatch cycle; it does not make the task immutable. A later user message resumes the workflow, increments its state version, and creates a new Coordinator WakeRequest. Existing completed/canceled runs remain audit history. If an uncancelable Provider turn is still running, its SessionBinding remains busy until that call returns, preventing overlapping turns.
+
+Context is role-scoped. Coordinator receives the current route envelope, bounded conversation route history, task description, and active member directory. Ordinary roles receive only the current objective, current inbound message, task identity/title, workflow version, and explicit references; their Provider Session already carries its own turn history.
+
+`session_bindings` is the Control Plane authority for `(task, profile) → Provider Session`. `agent_sessions` is the provider-session ledger used by runtime diagnostics and legacy APIs. Dispatcher creation, restoration, telemetry, and startup reconciliation keep the ledger synchronized; it is not a second routing authority.
+## Provider Session Titles
+
+Session naming is a provider capability, not a Claude-specific Control Plane concern. `ProviderCapabilities.session_titles` advertises support, `SessionCreateRequest.session_title` carries the requested initial title, and `AgentProvider.rename_session()` provides post-creation rename. The runtime persists the resulting `session_title` metadata. Claude Code titles use `EditBoard [{display_name}|{role}:{profile_id}] task:{task_id[:8]}`. Because Claude creates its local transcript on the first real turn, the adapter defers an initial `FileNotFoundError` and applies the title after the first `ResultMessage`.

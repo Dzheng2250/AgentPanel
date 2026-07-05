@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from agent_panel.backends.provider import AgentProvider
 from agent_panel.backends.types import (
+    ProviderError,
     ProviderSessionRef,
     RuntimeEvent,
     RuntimeResponse,
@@ -88,6 +89,25 @@ class AgentRuntimeService:
                 raise
             return ref, False
 
+    async def rename_session(self, session: ProviderSessionRef, title: str) -> ProviderSessionRef:
+        if not self.provider.capabilities().session_titles:
+            raise ProviderError(
+                "unsupported_capability",
+                f"Provider '{self.provider.name}' does not support session titles",
+            )
+        renamed = await self.provider.rename_session(session, title)
+        async with SessionLocal() as db, db.begin():
+            row = (
+                await db.execute(
+                    select(AgentSession).where(AgentSession.session_id == session.external_id)
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                metadata = json.loads(row.metadata_json or "{}")
+                metadata["session_title"] = title.strip()
+                row.metadata_json = json.dumps(metadata, ensure_ascii=False)
+        return renamed
+
     async def restore_external_session(
         self,
         *,
@@ -120,7 +140,9 @@ class AgentRuntimeService:
             rows = (await session.execute(stmt)).scalars().all()
         return [
             ProviderSessionRef(
-                provider=(json.loads(r.metadata_json or "{}").get("provider") or self.provider.name),
+                provider=(
+                    json.loads(r.metadata_json or "{}").get("provider") or self.provider.name
+                ),
                 external_id=r.session_id,
                 profile_id=r.agent_profile_id,
                 cwd=r.cwd,
