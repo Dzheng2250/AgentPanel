@@ -136,6 +136,60 @@ class Decision(BaseModel):
         default=None, description="Required for forward/reply; exact content sent to the target."
     )
     message_kind: str | None = None
+    was_salvaged: bool = Field(
+        default=False,
+        description=(
+            "True when decide_next synthesized a routing_proposal from the "
+            "Coordinator's natural-language intent because the structured "
+            "proposal was missing. Audit logging should record this."
+        ),
+    )
+
+
+def _salvage_routing_proposal_from_text(
+    result: SessionResult,
+    state: DecisionState,
+) -> RoutingProposal | None:
+    """Best-effort fallback when Coordinator failed to construct a structured
+    RoutingProposal but the natural-language fields name an available group
+    member.
+
+    The design says ``routing_proposal`` is required and must be a structured
+    object — but the model in practice writes its routing intent into
+    ``summary`` / ``outbound_message`` (e.g. ``summary="forward opener to new_dou (Yue Yunpeng)"``)
+    while leaving ``routing_proposal=null``. Strict fallback would pause the
+    workflow; this salvager reads the explicit profile-id mention out of the
+    text and turns it into a ``forward`` proposal so the right worker is woken
+    without re-prompting Coordinator.
+
+    Returns ``None`` if no usable profile_id is mentioned. Always sets
+    ``reason`` so the audit trail records the salvage.
+    """
+    if result.routing_proposal is not None:
+        return None
+    text = " ".join(
+        piece for piece in (result.summary, result.outbound_message) if piece
+    ).strip()
+    if not text:
+        return None
+    text_lower = text.lower()
+    for profile_id in sorted(state.available_profiles):
+        if profile_id in (state.coordinator_profile_id, "user"):
+            continue
+        if profile_id.lower() in text_lower:
+            return RoutingProposal(
+                action="forward",
+                target_profile_id=profile_id,
+                objective=result.summary or "Per coordinator's natural-language intent.",
+                forwarded_content=result.outbound_message or result.summary or text,
+                in_reply_to_message_id=state.inbound_message_id,
+                reason=(
+                    "Coordinator's structured proposal was missing; routing "
+                    "synthesized from a natural-language mention of this "
+                    "profile in summary/outbound_message."
+                ),
+            )
+    return None
 
 
 def decide_next(state: DecisionState, result: SessionResult) -> Decision:
@@ -154,12 +208,21 @@ def decide_next(state: DecisionState, result: SessionResult) -> Decision:
         )
 
     proposal = result.routing_proposal
+    salvaged_flag = False
     if proposal is None or proposal.in_reply_to_message_id != state.inbound_message_id:
-        return Decision(action="ask_user", reason_code="invalid_coordinator_proposal")
+        salvaged = _salvage_routing_proposal_from_text(result, state)
+        if salvaged is None:
+            return Decision(action="ask_user", reason_code="invalid_coordinator_proposal")
+        proposal = salvaged
+        salvaged_flag = True
     if proposal.action == "complete_task":
         if state.has_open_requests or state.has_input_required_runs:
             return Decision(action="wait", reason_code="task_not_quiescent")
-        return Decision(action="complete_task", reason_code="coordinator_proposal")
+        return Decision(
+            action="complete_task",
+            reason_code="coordinator_proposal",
+            was_salvaged=salvaged_flag,
+        )
     if proposal.action == "ask_user":
         return Decision(
             action="ask_user",
@@ -168,9 +231,14 @@ def decide_next(state: DecisionState, result: SessionResult) -> Decision:
             objective=proposal.objective,
             forwarded_content=proposal.forwarded_content,
             message_kind="input_request",
+            was_salvaged=salvaged_flag,
         )
     if proposal.action == "pause_task":
-        return Decision(action="pause_task", reason_code="coordinator_proposal")
+        return Decision(
+            action="pause_task",
+            reason_code="coordinator_proposal",
+            was_salvaged=salvaged_flag,
+        )
 
     target_id = (
         proposal.target_profile_id
@@ -185,13 +253,18 @@ def decide_next(state: DecisionState, result: SessionResult) -> Decision:
             objective=proposal.objective,
             forwarded_content=proposal.forwarded_content,
             message_kind="reply",
+            was_salvaged=salvaged_flag,
         )
     if (
         not target_id
         or target_id == state.coordinator_profile_id
         or target_id not in state.available_profiles
     ):
-        return Decision(action="ask_user", reason_code="invalid_coordinator_target")
+        return Decision(
+            action="ask_user",
+            reason_code="invalid_coordinator_target",
+            was_salvaged=salvaged_flag,
+        )
     return Decision(
         action="wake_session",
         reason_code="coordinator_proposal",
@@ -199,4 +272,5 @@ def decide_next(state: DecisionState, result: SessionResult) -> Decision:
         objective=proposal.objective,
         forwarded_content=proposal.forwarded_content,
         message_kind="delegation" if proposal.action == "forward" else "reply",
+        was_salvaged=salvaged_flag,
     )

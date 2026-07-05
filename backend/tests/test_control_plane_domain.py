@@ -157,3 +157,105 @@ def test_coordinator_forward_recovers_missing_content_fields() -> None:
     assert result.routing_proposal is not None
     assert result.routing_proposal.objective == "Routing to new_dou as lead comedian."
     assert result.routing_proposal.forwarded_content == "The crosstalk performance has restarted."
+
+
+def test_coordinator_null_proposal_salvages_target_from_text() -> None:
+    """v1.4.2-a2a: when the Coordinator submits routing_proposal=null but
+    the natural-language fields name an available group member, decide_next
+    salvages a forward proposal from the text. The corresponding Decision
+    carries was_salvaged=True so the control plane can audit-log the event.
+
+    This is the user's reported failure mode: Coordinator says
+    'forward opener to dougen' in summary, leaves routing_proposal=null,
+    and the system used to silently route to ask_user (pause) instead.
+    """
+    result = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "final": True,
+            "summary": "Restart crosstalk: forward opener to dougen",
+            "outbound_message": (
+                "Restarting the performance; forwarding the opener to dougen "
+                "to lead the routine."
+            ),
+            "routing_proposal": None,
+        }
+    )
+
+    decision = decide_next(state("coordinator"), result)
+
+    assert decision.action == "wake_session"
+    assert decision.target_profile_id == "dougen"
+    assert decision.message_kind == "delegation"
+    assert decision.was_salvaged is True
+    assert decision.reason_code == "coordinator_proposal"
+
+
+def test_coordinator_null_proposal_no_salvage_when_text_has_no_profile_id() -> None:
+    """When summary/outbound_message does not mention an available profile_id,
+    salvage returns None and the original invalid_coordinator_proposal path
+    is taken (pause + user_input_required).
+    """
+    result = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "final": True,
+            "summary": "I cannot decide which group member to dispatch to.",
+            "outbound_message": "Need user to clarify the target.",
+            "routing_proposal": None,
+        }
+    )
+
+    decision = decide_next(state("coordinator"), result)
+
+    assert decision.action == "ask_user"
+    assert decision.reason_code == "invalid_coordinator_proposal"
+    assert decision.was_salvaged is False
+
+
+def test_worker_null_proposal_does_not_trigger_salvage() -> None:
+    """Salvage is coordinator-only. Worker results legitimately carry
+    routing_proposal=null (workers are not allowed to propose). decide_next
+    must continue to wake Coordinator.
+    """
+    result = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "final": True,
+            "summary": "Worker is done; no proposal to add.",
+            "outbound_message": "The opener is delivered and is ready.",
+            "routing_proposal": None,
+        }
+    )
+
+    decision = decide_next(state("dougen"), result)
+
+    assert decision.action == "wake_coordinator"
+    assert decision.was_salvaged is False
+
+
+def test_structured_proposal_takes_precedence_over_salvage() -> None:
+    """If Coordinator does submit a proper RoutingProposal, salvage is
+    not consulted and was_salvaged=False.
+    """
+    result = SessionResult.model_validate(
+        {
+            "state": "completed",
+            "summary": "Explicitly routing to penggen.",
+            "outbound_message": "And by the way dougen is also mentioned in text.",
+            "routing_proposal": {
+                "action": "forward",
+                "target_profile_id": "penggen",
+                "objective": "Take the follow-up turn",
+                "forwarded_content": "Continue from opener",
+                "in_reply_to_message_id": "message-1",
+                "reason": "Explicit routing",
+            },
+        }
+    )
+
+    decision = decide_next(state("coordinator"), result)
+
+    assert decision.target_profile_id == "penggen"
+    assert decision.was_salvaged is False
+

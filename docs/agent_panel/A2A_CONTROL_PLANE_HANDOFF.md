@@ -402,6 +402,103 @@ backend 的归一化只是**容错**，不解决行为问题。**真正的根治
 
 **独立 lint 债（与本 commit 无关）**：`dispatcher.py:89` 的 SIM105 `try/except/pass → contextlib.suppress(TimeoutError)` 在 f41ed09 起就存在，留待独立 lint 清理。
 
+### v1.4.2-a2a — Coordinator 提交 null proposal 时的 natural-language salvage + schema 拒绝 null
+
+**用户截图证据**（2026-07-05 task 4c9ed1f0 16:50:24 / 16:52:48 两次提交）：
+
+```json
+{
+  "state": "completed",
+  "summary": "Restart crosstalk: forward opener to new_dou (Yue Yunpeng)",
+  "outbound_message": "Restarting the crosstalk performance on theme two ma gua. Forwarding the opener to the dou-gen (Yue Yunpeng) to lead the routine again.",
+  "routing_hint": null,
+  "routing_proposal": null
+}
+```
+
+模型 **意图清晰**——summary 直接点名 `new_dou`，outbound_message 也点名 dou-gen (Yue Yunpeng)，但 **submit 的 `routing_proposal` 字段是 null**。Control Plane 收到这条：
+- decide_next 看到 `proposal is None` → 返 `Decision(ask_user, invalid_coordinator_proposal)`
+- service.py:683 拦截：prior_invalid ≥ 1 → workflow.status="paused" + `user_input_required` 事件
+- 截图下方 UI 显示 "Routing decision for 重新开始表演: action=forward, target=new_dou"——这是 UI 从 outbound_message 文本里抓出来的（**UI 在渲染假决策**），但 Control Plane 自己从来**没有**唤醒 new_dou / new_peng。
+- 5 个 wake_requests 全是 coordinator 上的，new_dou / new_peng 的 `session_bindings.status` 始终是 `sleeping`，`external_session_id` 始终是 `None`。
+
+**之前两次提交（v1.4.0-a2a + v1.4.1-a2a）都没修这个症状**：
+
+- v1.4.0-a2a 只动 `session_bindings` 预填充——表面和"wake 谁"无关
+- v1.4.1-a2a 只动 Path A（service.py:683 修复 wake 的 objective）——但截图里的两次都是 **普通 user_message wake**（不是修复 wake），那一段 directive 文本根本不会被看到
+
+**这次修复做三件事**：
+
+**1) domain.py: 新增 `_salvage_routing_proposal_from_text`（pure function）**
+
+当 `result.routing_proposal is None` 且 source 是 coordinator 时，扫 `(summary + outbound_message).lower()` 看有没有出现 `available_profiles` 里的某个 profile_id（按字母序选第一个匹配，跳过 `coordinator` 和 `user`）。命中就构造一个 **合法** `RoutingProposal(action="forward", target=命中id, objective=summary, forwarded_content=outbound_message or summary, in_reply_to_message_id, reason="Coordinator 的结构化 proposal 缺失，从自然语言文本拼出")`。
+
+`decide_next` 在原来 `if proposal is None: return ask_user + invalid` 之前先调 salvage：
+- 命中 → 用 salvaged proposal 继续（`was_salvaged=True`），返回 `wake_session → 命中 role`
+- 不命中 → 走原来 `ask_user + invalid_coordinator_proposal` 路径（→ service.py:683 的两次无效 → pause + user_input_required）
+
+`Decision` 模型加了 `was_salvaged: bool = False` 字段。`service.py:_apply_next_decision` 在调 `decide_next` 之后检查 `decision.was_salvaged`，为 True 时写一条 `WorkflowEvent(event_type="coordinator_proposal_salvaged", payload={salvaged_target, reason_code})`。
+
+**2) dispatcher.py: schema 拒绝 `routing_proposal: null`**
+
+coordinator 的 `_submission_tool` 之前 anyOf 是 `[RoutingProposal object, "", null]`——这条让 Claude 在 MCP 层提交 `null` 时被**接受**、`accepted=true` 返回、CP 收到后才发现 null。现在改成 `[RoutingProposal object, ""]`（保留空串 F4 兼容入口），加上要求 `routing_proposal` 是必填字段。
+
+实际效果：
+- Claude 提交 `null` → MCP 层拒收 → `_run_provider_turn` 看到 `result_submitted=False` → 走 Path B（`_protocol_repair_prompt` 已在 v1.4.1-a2a 里给了 forward + complete_task 两个示例）→ 第二次还失败 → `mark_protocol_invalid` → `_maybe_pause_on_protocol_loop` (THRESHOLD=3)
+- Claude 提交 `""` → MCP 接受 → handler `_normalize_empty_payload` 把 `""` 变 `None` → decide_next 看到 null → salvage 不命中（如果文本里**有** profile_id 才命中）→ 走 salvage 或者 invalid
+- Claude 提交合法 object → 正常路径
+
+schema + salvage 一起提供的真实链路：
+
+| 模型 submit | MCP layer | normalize | salvage | 结果 |
+|---|---|---|---|---|
+| 合法 RoutingProposal object | 通过 | — | 不触发 | 正常 dispatch 到 target |
+| `""` | 通过 | `→ None` | 看文本 | 命中 → wake target；不命中 → repair wake → pause |
+| `null` | **拒绝** | — | — | retry → `_protocol_repair_prompt` (Path B) → 仍失败 → protocol.invalid × THRESHOLD → pause |
+
+**为什么不只 salvage、不动 schema**：
+
+- 不紧 schema，模型继续交 null 也会被接受——salvage 救场但模型从此不再学习构造合法 object，永远依赖 salvager
+- 紧 schema 强制模型必须出合法 object 或显式空串，对 prompt 改造是 silent 的：下次 Claude 看到 tool 返回值是 tool error 而不是 accepted=true，自然会去读 prompt 学怎么修
+- salvage 是**过渡期救场**，schema 收紧是**长期合规**——两者不冲突
+
+**为什么不直接"decide_next 让 null+outbound_message 直接变 reply-to-user"**：
+
+我之前提过这个替代方案（用户确认 design 硬约束后撤回了）。这里 salvage 表面像回复给 user，本质区别：
+- reply-to-user = `action=ask_user`, `target=user`, 把 coordinator 的 outbound_message 当 user-facing 消息发出去 → **任务继续待 user 回复**
+- salvage = `action=forward`, `target=提到的 role` → **任务继续推进**，让 role 干活
+
+截图里 coordinator 说 "Forwarding the opener to new_dou"——这是 **期望 forward 干活**，不是期望 user 拍板。salvage 保留了 coordinator 的真实意图。
+
+**测试**（共 +5 条）：
+
+- `test_coordinator_null_proposal_salvages_target_from_text`（domain.py）：salvage 命中 → `wake_session`, target=dougen, was_salvaged=True
+- `test_coordinator_null_proposal_no_salvage_when_text_has_no_profile_id`：salvage 不命中 → `ask_user + invalid_coordinator_proposal`, was_salvaged=False
+- `test_worker_null_proposal_does_not_trigger_salvage`：worker 提 null 是合法的（worker 本来就不该有 proposal），salvage 不该触发（salvage 是 coordinator only），走 `wake_coordinator`
+- `test_structured_proposal_takes_precedence_over_salvage`：coordinator 已交合法 proposal，salvage 不该被调用（`if result.routing_proposal is not None: return None`），target=显式路由值
+- `test_coordinator_tool_schema_rejects_null_payload_at_mcp_layer`（fixes.py）：用 `jsonschema.Draft202012Validator` 真校验 MCP schema——`object_payload`、`""` 通过，`null_payload` 报错
+
+`test_coordinator_tool_schema_routes_empty_legacy_value_to_handler` 扩展了对 `{"type": "null"} not in variants` 的断言。
+
+**测试结果**：46 passed（41 → 46）。
+
+**已经验证的语义**：
+
+- v1.4.2-a2a 完全替代 v1.4.1-a2a 的故障形态：之前是 coordinator 卡死的根因没了
+- 用户截图描述的症状（说"forward to new_dou"但没人 wake）——salvage 第一次提交就能直接恢复
+- 即使 salvage 也没法救（极端情况：coordinator 在 summary 里**完全没**提任何 profile_id 名），原本的 `pause + user_input_required` 仍然在工作——设计硬约束的出口没被破坏
+
+**未改**：
+
+- service.py:683 的 prior_invalid 计数逻辑不变
+- `_protocol_repair_prompt` 还是空意图 → 退路用，原 v1.4.1-a2a 的 directive 文本也保留
+- Coordinator session 长生命周期
+- `agent_sessions` 是账本投影，`session_bindings` 还是路由权威
+
+**UI 那边的 "Routing decision for 重新开始表演: ..." 显示**——这看起来是 UI 层从 outbound_message 文本抽出来的（**不是 Control Plane 真做的决策**）。它 misleading 用户以为 new_dou 已经被 wake 了，但 CP 实际是 invalid path。这条在 §12 后续建议里有"修控制面 UI 显示"的事项；后端 v1.4.2-a2a 不动前端。
+
+**独立 lint 债**：仍是 `dispatcher.py:89` 的 SIM105，不属于本 commit。
+
 ## 12. 后续建议优先级
 
 1. 增加数据库 schema version 和 Alembic/等价 migration，消除启动时手写 ALTER。

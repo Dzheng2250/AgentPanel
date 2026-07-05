@@ -498,17 +498,24 @@ class Dispatcher:
         if profile_id == "coordinator":
             properties["routing_proposal"] = {
                 "description": (
-                    "A structured routing object. Empty string/null are accepted only for "
-                    "legacy recovery and will trigger a new coordinator repair request."
+                    "Required. Must be a structured RoutingProposal object "
+                    "(forward / reply / ask_user / pause_task / complete_task). "
+                    "Empty string is accepted only as a legacy recovery sentinel "
+                    "that goes through _normalize_empty_payload to None; the "
+                    "Control Plane then either salvages routing intent from "
+                    "summary/outbound_message or queues a coordinator repair "
+                    "request. Submitting null will be rejected by the schema."
                 ),
                 "anyOf": [
                     {"$ref": "#/$defs/RoutingProposal"},
                     {"type": "string", "maxLength": 0},
-                    {"type": "null"},
                 ],
             }
             required.append("routing_proposal")
-            role_description = "Coordinator calls must include one non-null routing_proposal."
+            role_description = (
+                "Coordinator calls must include a structured RoutingProposal "
+                "object (not null and not empty string)."
+            )
         else:
             properties["outbound_message"] = {
                 "type": "string",

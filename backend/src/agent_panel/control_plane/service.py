@@ -662,6 +662,23 @@ class ControlPlaneService:
             ),
             result,
         )
+        if decision.was_salvaged:
+            session.add(
+                WorkflowEvent(
+                    task_id=task.id,
+                    event_type="coordinator_proposal_salvaged",
+                    actor_id=source_run.agent_profile_id,
+                    state_version=workflow.state_version,
+                    payload_json=json.dumps(
+                        {
+                            "request_id": source_run.id,
+                            "salvaged_target": decision.target_profile_id,
+                            "reason": decision.reason_code,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            )
         if decision.action == "complete_task":
             task.status = "done"
             workflow.status = "completed"

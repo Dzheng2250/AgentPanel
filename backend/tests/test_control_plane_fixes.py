@@ -340,6 +340,56 @@ async def test_coordinator_tool_schema_routes_empty_legacy_value_to_handler(
     assert {"$ref": "#/$defs/RoutingProposal"} in variants
     assert {"type": "string", "maxLength": 0} in variants
     assert "routing_proposal" in schema["required"]
+    # v1.4.2-a2a: null is no longer accepted at the MCP boundary. Empty string
+    # is the only legacy compat sentinel — it goes through _normalize_empty_payload
+    # to None and then either salvage or repair wakes the right role.
+    assert {"type": "null"} not in variants
+
+
+@pytest.mark.asyncio
+async def test_coordinator_tool_schema_rejects_null_payload_at_mcp_layer(
+    session_factory,
+) -> None:
+    """Coordinator MCP schema must reject routing_proposal=null outright.
+    Pair with the salvage safety net: schema rejects null so Claude cannot
+    keep submitting null and getting accepted=True.
+    """
+    from jsonschema import Draft202012Validator
+
+    dispatcher = Dispatcher(session_factory, ControlPlaneService(session_factory))
+    schema = dispatcher._submission_tool("coordinator").input_schema
+
+    object_payload = {
+        "state": "completed",
+        "summary": "Route to new_dou",
+        "routing_proposal": {
+            "action": "forward",
+            "target_profile_id": "new_dou",
+            "objective": "Lead the routine",
+            "forwarded_content": "The opener",
+            "in_reply_to_message_id": "inbound-1",
+            "reason": "Lead opener",
+        },
+    }
+    empty_string_payload = {
+        "state": "completed",
+        "summary": "I have no decision",
+        "routing_proposal": "",
+    }
+    null_payload = {
+        "state": "completed",
+        "summary": "I have no decision",
+        "routing_proposal": None,
+    }
+
+    Draft202012Validator.check_schema(schema)
+    Draft202012Validator(schema).validate(object_payload)
+    Draft202012Validator(schema).validate(empty_string_payload)
+
+    null_errors = list(Draft202012Validator(schema).iter_errors(null_payload))
+    assert null_errors, (
+        "expected schema to reject routing_proposal=null but it accepted the payload"
+    )
 
 
 @pytest.mark.asyncio
