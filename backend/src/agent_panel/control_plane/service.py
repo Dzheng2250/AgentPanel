@@ -244,7 +244,7 @@ class ControlPlaneService:
                         select(A2AMessage)
                         .where(A2AMessage.conversation_id == route_message.conversation_id)
                         .order_by(A2AMessage.created_at.desc())
-                        .limit(20)
+                        .limit(10)
                     )
                 )
                 .scalars()

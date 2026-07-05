@@ -564,7 +564,7 @@ class Dispatcher:
                     payload_json=json.dumps({"request_id": request.id}),
                 )
             )
-        await self._escalate_failure(task_id, source_profile_id, "protocol_invalid")
+        await self._maybe_pause_on_protocol_loop(task_id, source_profile_id)
 
     async def mark_failure(self, request_id: str, message: str) -> None:
         task_id = None
@@ -602,18 +602,7 @@ class Dispatcher:
         if task_id is None:
             return
         if source_profile_id == "coordinator":
-            async with self.session_factory() as session, session.begin():
-                workflow = await session.get(TaskWorkflow, task_id)
-                if workflow is not None:
-                    workflow.status = "paused"
-                session.add(
-                    WorkflowEvent(
-                        task_id=task_id,
-                        event_type="user_input_required",
-                        state_version=workflow.state_version if workflow else 0,
-                        payload_json=json.dumps({"reason": reason}),
-                    )
-                )
+            await self._pause_for_user(task_id, reason=reason)
             return
         try:
             await self.service.route_control_plane_error(
@@ -623,6 +612,68 @@ class Dispatcher:
             )
         except Exception:
             log.exception("failed to escalate %s for task %s", reason, task_id)
+
+    # How many recent ``protocol.invalid`` events trigger a hard pause + ask-user
+    # instead of looping coordinator-mediated routing. Picked to tolerate 2
+    # single failures (network blips, transient context weirdness) before
+    # alerting the user, but small enough that a stuck loop is bounded.
+    PROTOCOL_LOOP_THRESHOLD = 3
+
+    async def _maybe_pause_on_protocol_loop(
+        self, task_id: str | None, source_profile_id: str | None
+    ) -> None:
+        if task_id is None:
+            return
+        async with self.session_factory() as session:
+            recent_invalid = (
+                (
+                    await session.execute(
+                        select(WorkflowEvent)
+                        .where(
+                            WorkflowEvent.task_id == task_id,
+                            WorkflowEvent.event_type == "protocol.invalid",
+                        )
+                        .order_by(WorkflowEvent.created_at.desc())
+                        .limit(self.PROTOCOL_LOOP_THRESHOLD)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if len(recent_invalid) < self.PROTOCOL_LOOP_THRESHOLD:
+            # Still under threshold — let the coordinator keep trying.
+            await self._escalate_failure(task_id, source_profile_id, "protocol_invalid")
+            return
+        # Loop detected: pause workflow and ask the user. We deliberately do
+        # NOT call _escalate_failure here because that would route back to
+        # the coordinator and restart the loop.
+        log.warning(
+            "task %s hit protocol_invalid threshold (%d) — pausing for user input",
+            task_id,
+            self.PROTOCOL_LOOP_THRESHOLD,
+        )
+        await self._pause_for_user(
+            task_id, reason="protocol_repair_loop_threshold_reached"
+        )
+
+    async def _pause_for_user(self, task_id: str, *, reason: str) -> None:
+        """Pause the workflow and emit ``user_input_required``.
+
+        No further routing — user must explicitly intervene.
+        """
+        async with self.session_factory() as session, session.begin():
+            workflow = await session.get(TaskWorkflow, task_id)
+            if workflow is not None:
+                workflow.status = "paused"
+                workflow.updated_at = _utcnow()
+            session.add(
+                WorkflowEvent(
+                    task_id=task_id,
+                    event_type="user_input_required",
+                    state_version=workflow.state_version if workflow else 0,
+                    payload_json=json.dumps({"reason": reason}),
+                )
+            )
 
     @staticmethod
     def _system_instruction(role_prompt: str) -> str:

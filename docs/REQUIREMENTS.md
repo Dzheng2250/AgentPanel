@@ -195,6 +195,19 @@ runtime.open_session(SessionCreateRequest(profile_id, cwd, task_id, ...))
 
 ---
 
+## 3.5 v1.1 扩展：A2A Control Plane 对 prompt 内容设计的扩展
+
+后端 v1.1 引入 A2A Control Plane（详见 [docs/agent_panel/A2A_CONTROL_PLANE_HANDOFF.md](agent_panel/A2A_CONTROL_PLANE_HANDOFF.md)）。它对本节 §B（prompt 内容设计）有两个新增的约束：
+
+1. **每轮必须调用一次 `submit_turn_result` MCP tool**：所有 role（含 coordinator）的每一 wake 必须在 prompt 里明确"以调用该 tool 终止本轮"；把 `state` / `summary` / `outbound_message` / `routing_hint` / `routing_proposal` / `artifacts` 写齐。
+2. **Coordinator 必须返回 `routing_proposal`**：非 coordinator role 的 tool payload 强制非空 `outbound_message` 且**禁止**填写 `routing_proposal`（backend 拒绝 `worker_cannot_submit_routing_proposal`）；coordinator 的 tool payload 强制非空 `routing_proposal`。
+
+这两条约束通过 `prompts/templates/` 下 `agents/`、`stages/`、`fragments/` 模板强注入 prompt 实现。**它们是产品级约束，不是程序级校验**——backend 校验是 fail-safe、prompt 约束是 happy-path。
+
+其余 §4（消息路由契约）的核心规则（group-scoped + busy-gated）仍然成立，但**路由权威已迁移到 ControlPlaneService**——`MessageRouter` 仅作为向后兼容入口，新流量走 `/api/control-plane` 下的端点。详见 handoff doc §3。
+
+---
+
 ## 4. 我们拥有 C — 消息路由契约
 
 ### 4.1 总则

@@ -231,9 +231,10 @@ cd backend
 
 ### P1：调度能力
 
-- 仅单路串行，不支持并行派遣、广播、join barrier、quorum 或多个 Coordinator。
+- 仅单路串行，不支持并行派遣、广播、join barrier、quorum 或多个 Coordinator。**这是 v1.1 的明确边界**——后续真出现并行 fan-out 需求，再单独 v1.2 启 new plan 形态。
 - Coordinator 仍可能产生语义上不佳但 schema 合法的路由。程序会校验目标、回复链和循环，但无法证明内容质量。
 - 相同非法 proposal 修复一次；连续无效或循环路由会暂停并要求用户处置。
+- **（v1.1 已加硬暂停）** `Dispatcher.PROTOCOL_LOOP_THRESHOLD = 3`：连续 3 次 `protocol.invalid` 同一个 task 会自动 `workflow.status = "paused"` 并写一条 `user_input_required` WorkflowEvent，**不再跳回 Coordinator 循环**。
 - Watchdog 的长期停滞检测仍弱于设计目标，目前主要依赖 lease recovery、重试耗尽和显式循环保护。
 
 ### P1：数据与部署
@@ -241,6 +242,7 @@ cd backend
 - 当前按单进程、多协程运行；SQLite lease 结构为多 Worker 预留，但未做多进程/多机压力验证。
 - 数据库只有有限的 additive startup compatibility（新增列和 Session reconciliation），没有正式版本化 migration 工具。
 - `agent_sessions` 是账本投影，`session_bindings` 才是路由权威；后续代码不得反向从账本决定调度。
+- **（v1.1 已修复 DELETE handler）** `DELETE /api/tasks/{id}` 现在先调 `_control_plane.cancel_task(task_id)`（让 workflow / bindings / wake_requests 一致），再 archive legacy `agent_sessions`，最后再 DELETE Task。这一步保证新旧两张表一起收敛到 task 删除。
 - `_utcnow()` 仍使用 `datetime.utcnow()`，测试产生弃用警告，应单独迁移为 timezone-aware UTC。
 
 ### P2：产品和可观测性
@@ -248,8 +250,26 @@ cd backend
 - 前端没有自动化测试框架，当前依赖 TypeScript、build 和人工交互验收。
 - Control Plane API 暂未直接返回 `session_title`，虽然 metadata 已持久化；若要在 UI 一键复制恢复命令，需要补 API 字段和按钮。
 - Coordinator 全过程展示在主时间线，便于调试但信息密度高；后续可增加“业务视图/路由调试视图”切换。
-- 当前 conversation history 只按数量截断，没有 token budget、摘要或相关性检索。
+- **（v1.1 已收紧）** Coordinator `conversation_history` 窗口从 20 截到 10。**仍是 count-based** — token-budget 截断、摘要、相关性检索继续 deferred 到 v1.2。
 - 旧 `run_mvp.py` 等脚本仍描述旧 WorkItem 编排，不能作为新 Control Plane 的权威示例，应迁移或标记废弃。
+
+### v1.1 边界陈述（用户已确认）
+
+短期不动的几条，由用户在 `[2026-07-05]` 的 handoff 评审中确认：
+
+- **单点 Coordinator**：所有 user 和 role 流量都过同一个 coordinator session。后续做并行 fan-out 时再拆。
+- **Tool schema 单名分支**（`submit_turn_result` 在运行时按 `profile_id` 改 schema）：保留单 tool、运行时改 schema 的设计。改 design 风险大于收益，留 v1.2 再说。
+- **Coordinator session 长生命周期**：coordinator session 不停被复用，每条用户消息都从同一个 session 起。改 stateless 路由风险大、收益待评估，留 v1.2。
+
+### v1.1 已应用的小补丁（不影响 v1.1 目标态，仅收紧边界）
+
+| 编号 | 改动 | 文件 | 测试 |
+|---|---|---|---|
+| F1 | `DELETE /api/tasks/{id}` 先调 `_control_plane.cancel_task()`，再 archive `agent_sessions`，最后 DELETE；保证新旧两张表一致收敛 | `backend/src/agent_panel/api/tasks.py` | `test_delete_task_handler_archives_legacy_ledger_and_cancels_via_control_plane` |
+| F2 | `Dispatcher.PROTOCOL_LOOP_THRESHOLD=3`：连续 3 次 `protocol.invalid`（同一 task）硬暂停 workflow，不再无脑回 Coordinator | `backend/src/agent_panel/control_plane/dispatcher.py`（`_maybe_pause_on_protocol_loop` / `_pause_for_user`） | `test_protocol_loop_hard_pauses_after_threshold` |
+| F3 | Coordinator snapshot `conversation_history` 窗口 20 → 10（仅 count-based；token budget deferred） | `backend/src/agent_panel/control_plane/service.py` | `test_coordinator_snapshot_history_trimmed_to_ten` |
+
+新测试在 `backend/tests/test_control_plane_fixes.py`，3 个全绿；既有 29 个测试继续全绿 = **32 passed**。
 
 ## 12. 后续建议优先级
 

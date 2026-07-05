@@ -184,18 +184,32 @@ async def abort_task(task_id: str, session: AsyncSession = Depends(get_session))
 
 @router.delete("/{task_id}", status_code=204)
 async def delete_task(task_id: str, session: AsyncSession = Depends(get_session)):
+    """Delete a task. Steps, in order:
+
+    1. ``ControlPlaneService.cancel_task`` — flushes the new control plane
+       (workflow + wake_requests + session_bindings + runs) so the task stops
+       driving new work before the row goes away.
+    2. Archive the legacy ``agent_sessions`` ledger rows (turn their
+       ``is_active`` off). The legacy ledger is read by ``runtime.open_session``
+       and the reconciliation bootstrap; archiving keeps that path consistent
+       with the task_id being gone. We never touch Claude's ``~/.claude``
+       files — that's out of scope per ``docs/REQUIREMENTS.md §1.2``.
+    3. ``DELETE FROM tasks`` — cascades to messages / work_items / decisions /
+       a2a_messages / session_outputs / dispatch_decisions / workflow_events /
+       artifacts. ``agent_sessions.task_id`` becomes ``NULL`` via
+       ``ondelete=SET NULL``; we keep the row because we flipped
+       ``is_active=False`` in step 2.
+    """
     from sqlalchemy import delete, update
 
     from agent_panel.db.models import AgentSession, Task, _utcnow
 
-    # 1. Archive this task's agent sessions BEFORE deleting the Task row.
-    #    Why archive first: AgentSession.task_id is FK with ondelete=SET NULL —
-    #    once Task is gone, we lose the (task_id, is_active) link. By flipping
-    #    is_active=False first, the row is preserved (with task_id still set)
-    #    as audit history, and open_session() will skip it via the
-    #    `is_active IS TRUE` filter.
-    #    We **never** touch Claude's jsonl files (out of scope — that's
-    #    Claude Code CLI's domain). See docs/REQUIREMENTS.md §1.2.
+    # 1. Cancel via control plane — sets workflow.status, frees bindings.
+    if _control_plane:
+        await _control_plane.cancel_task(task_id)
+
+    # 2. Archive legacy ledger (must happen before deleting the Task row to
+    #    keep the FK handle for the WHERE clause).
     now = _utcnow()
     await session.execute(
         update(AgentSession)
@@ -206,6 +220,6 @@ async def delete_task(task_id: str, session: AsyncSession = Depends(get_session)
         .values(is_active=False, last_active_at=now)
     )
 
-    # 2. Delete the Task row. Cascade clears messages / work_items / etc.
+    # 3. Delete Task (cascades to most other tables).
     await session.execute(delete(Task).where(Task.id == task_id))
     await session.commit()
