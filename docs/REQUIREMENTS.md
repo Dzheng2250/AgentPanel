@@ -47,6 +47,8 @@
 | `session_id` 跨进程持久化 | DB-first（`agent_sessions` 表 + `session_id UNIQUE`） | DB 删了 → CLI bootstrap 一个新的（合理） |
 | `wake_with()` 永远用 `self.ctx.session`，从不另开 | `Agent.wake_with` 直接读 `ctx.session`，不重新 select | 不会因重复 wake 而分裂 session |
 | 删 task = 软归档（`is_active=False`），不真删 Claude 的 session | task DELETE handler 第一步 `UPDATE ... SET is_active=False`，从不调用 CLI/proc 杀 session | jsonl 文件保留在 `~/.claude/projects/`；我们无视它 |
+| **v1.4.0+**：task 创建时 Control Plane 必须知道**全 roster** | `_bootstrap_task_in_session` 末尾调 `_seed_member_bindings`，对每个 active 群成员（除 coordinator/user）eager 插 SessionBinding 行（`status='sleeping'`, `external_session_id=None`） | UI 能列出"等首次调度"的角色；coordinator 卡死时仍能备查可用 workers |
+| **v1.4.0+**：Provider session 仍 lazy 创建 | `dispatcher.execute` 首次发现 `external_session_id is None` 时 `provider.create_session()` | 冷启动时不会同时拉起 N 个 Claude CLI 子进程 |
 
 > **类型层强制（v0.4.2+）**：`SessionCreateRequest.task_id` 和
 > `Agent.start(task_id=...)` 都是**必填**（无默认值）。空字符串会被

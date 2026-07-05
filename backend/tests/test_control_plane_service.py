@@ -106,6 +106,81 @@ async def test_bootstrap_is_idempotent_and_creates_coordinator_request(session_f
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_eagerly_registers_bindings_for_active_group_members(
+    session_factory,
+) -> None:
+    """After bootstrap, the Control Plane knows the full roster.
+
+    Every active member of the task's group (excluding ``coordinator``,
+    which is created via ``_create_run_and_request``, and ``user``, which
+    has no session) should have a SessionBinding row with
+    ``status='sleeping'`` and ``external_session_id=None``. The actual
+    Claude provider session is bootstrapped lazily on first wake so cold
+    start stays bounded.
+    """
+    service = ControlPlaneService(session_factory)
+    await service.bootstrap_task("task-1")
+
+    async with session_factory() as session:
+        bindings = (
+            (await session.execute(
+                select(SessionBinding).where(SessionBinding.task_id == "task-1")
+            ))
+            .scalars()
+            .all()
+        )
+    by_profile = {b.agent_profile_id: b for b in bindings}
+
+    # Fixture has coordinator + writer + reviewer, all active group
+    # members. user is excluded by definition.
+    assert set(by_profile) == {"coordinator", "writer", "reviewer"}, (
+        f"expected 3 bindings (coordinator+writer+reviewer); got {set(by_profile)}"
+    )
+
+    for profile_id, b in by_profile.items():
+        if profile_id == "coordinator":
+            # Coordinator binding may have an active Claude session if
+            # dispatcher has run; the eager seed only asserts the others.
+            continue
+        assert b.status == "sleeping", (
+            f"{profile_id}: expected status='sleeping', got {b.status!r}"
+        )
+        assert b.external_session_id is None, (
+            f"{profile_id}: expected no Claude session yet, got sid={b.external_session_id!r}"
+        )
+        assert b.cwd, f"{profile_id}: cwd should be populated from task.workspace_path"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_member_bindings_are_idempotent(session_factory) -> None:
+    """Re-bootstrapping the same task must not duplicate SessionBinding rows.
+
+    The eager seed must be idempotent because the user can call
+    ``route_user_message`` after a task was paused/canceled, which routes
+    through ``_bootstrap_task_in_session`` for the resume path. We don't
+    want that resume to add a second binding for ``writer``/``reviewer``.
+    """
+    service = ControlPlaneService(session_factory)
+    await service.bootstrap_task("task-1")
+    # Re-bootstrap (idempotency: same wake_request_id returned, no extra run)
+    await service.bootstrap_task("task-1")
+
+    async with session_factory() as session:
+        bindings = (
+            (await session.execute(
+                select(SessionBinding).where(SessionBinding.task_id == "task-1")
+            ))
+            .scalars()
+            .all()
+        )
+    profile_ids = [b.agent_profile_id for b in bindings]
+    # Each profile appears at most once.
+    assert len(profile_ids) == len(set(profile_ids)) == 3, (
+        f"expected exactly 3 unique bindings after re-bootstrap, got {profile_ids}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_wake_context_contains_actionable_group_roster(session_factory) -> None:
     service = ControlPlaneService(session_factory)
     request_id = await service.bootstrap_task("task-1")
@@ -434,7 +509,12 @@ async def test_user_message_resumes_completed_or_aborted_workflow(session_factor
         task = await session.get(Task, "task-1")
         workflow = await session.get(TaskWorkflow, "task-1")
         binding = (
-            await session.execute(select(SessionBinding).where(SessionBinding.task_id == "task-1"))
+            await session.execute(
+                select(SessionBinding).where(
+                    SessionBinding.task_id == "task-1",
+                    SessionBinding.agent_profile_id == "coordinator",
+                )
+            )
         ).scalar_one()
         task.status = "done"
         workflow.status = "completed"
@@ -461,7 +541,12 @@ async def test_session_binding_is_projected_to_provider_session_ledger(session_f
     await service.bootstrap_task("task-1")
     async with session_factory() as session, session.begin():
         binding = (
-            await session.execute(select(SessionBinding).where(SessionBinding.task_id == "task-1"))
+            await session.execute(
+                select(SessionBinding).where(
+                    SessionBinding.task_id == "task-1",
+                    SessionBinding.agent_profile_id == "coordinator",
+                )
+            )
         ).scalar_one()
         binding.external_session_id = "claude-session-1"
         binding.metadata_json = json.dumps({"source": "test"})

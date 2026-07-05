@@ -391,7 +391,12 @@ async def test_protocol_exhaustion_retires_poisoned_provider_session(
 
     async with session_factory() as session:
         binding = (
-            await session.execute(select(SessionBinding).where(SessionBinding.task_id == "task-1"))
+            await session.execute(
+                select(SessionBinding).where(
+                    SessionBinding.task_id == "task-1",
+                    SessionBinding.agent_profile_id == "coordinator",
+                )
+            )
         ).scalar_one()
         provider_session = (
             await session.execute(

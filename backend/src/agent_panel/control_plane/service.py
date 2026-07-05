@@ -158,6 +158,7 @@ class ControlPlaneService:
         )
         session.add(inbound)
         await session.flush()
+        await self._seed_member_bindings(session, task)
         return await self._create_run_and_request(
             session,
             task=task,
@@ -169,6 +170,72 @@ class ControlPlaneService:
             reference_agent_run_id=None,
             route_message=inbound,
         )
+
+    async def _seed_member_bindings(self, session: AsyncSession, task: Task) -> None:
+        """Eagerly register SessionBinding rows for every active group member.
+
+        Without this, the Control Plane only knows about role bindings that
+        a prior dispatch already created — leaving the coordinator blind to
+        "is new_dou available?" until it first forwards to new_dou. That
+        makes routing unobservable to the user (UI sees 1 binding, not N)
+        and creates a single point of failure: if the coordinator is busy
+        or buggy, no other role is registered to be dispatched.
+
+        v1.4.0+: every active member of the task's group (excluding
+        ``coordinator`` and ``user``) gets a SessionBinding row at
+        bootstrap time, with ``status='sleeping'`` and
+        ``external_session_id=None``. The actual Claude provider session
+        is created lazily by ``dispatcher.execute`` on first wake, so
+        cold-start cost stays bounded.
+
+        Idempotency: existing rows are left untouched, so re-bootstrap
+        (or resume of a paused task via ``route_user_message``) is safe.
+        """
+        member_ids = (
+            await session.execute(
+                select(AgentProfile.id)
+                .join(
+                    AgentGroupMembership,
+                    AgentGroupMembership.agent_profile_id == AgentProfile.id,
+                )
+                .where(
+                    AgentGroupMembership.group_id == task.group_id,
+                    AgentProfile.is_active.is_(True),
+                    AgentProfile.id != "user",
+                )
+            )
+        ).scalars().all()
+
+        for member_id in member_ids:
+            if member_id == "coordinator":
+                # Coordinator binding is created by _create_run_and_request
+                # below; keep that single source of truth.
+                continue
+            profile_row = await session.get(AgentProfile, member_id)
+            if profile_row is None:
+                continue
+            existing = (
+                await session.execute(
+                    select(SessionBinding).where(
+                        SessionBinding.task_id == task.id,
+                        SessionBinding.agent_profile_id == member_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                continue
+            session.add(
+                SessionBinding(
+                    id=str(uuid4()),
+                    task_id=task.id,
+                    agent_profile_id=member_id,
+                    provider=profile_row.backend,
+                    cwd=task.workspace_path,
+                    status="sleeping",
+                    external_session_id=None,
+                    metadata_json="{}",
+                )
+            )
 
     async def _create_run_and_request(
         self,

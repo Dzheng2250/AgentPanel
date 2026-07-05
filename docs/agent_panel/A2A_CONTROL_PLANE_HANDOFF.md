@@ -298,6 +298,46 @@ backend 的归一化只是**容错**，不解决行为问题。**真正的根治
 
 这条改动只动一个 markdown 模板文件；不改代码、不动 schema、不改 validator。配合 F4（normalize）即可让 Coordinator 在 F3 conversation_history 收窄后仍维持高命中。
 
+### v1.4.0-a2a — Eager SessionBinding seed（Control Plane 必须知道全 roster）
+
+**用户反馈**：`xiangsheng-team` task 创建后，DB 里只有 coordinator 1 条 binding；`new_dou` / `new_peng` 完全没有，直到 coordinator 第一次 forward 时才 lazy-create。这让 Control Plane 失去"全局视图"：
+
+- UI 不能列出"这个 task 的所有可用 workers"
+- Coordinator 卡死时（常见的"22 次 submit duplicate=true 死循环"场景），没有任何"提前备好"的 binding 可被另起调度
+- 调试时我们必须进 DB 才能知道 task 本应有几个角色
+
+**修复**（[backend/src/agent_panel/control_plane/service.py:174-251](backend/src/agent_panel/control_plane/service.py#L174-L251)）：新增 `ControlPlaneService._seed_member_bindings()`，在 `_bootstrap_task_in_session` 末尾调用：
+
+- 查 `agent_profiles` JOIN `agent_group_memberships` WHERE `group_id = task.group_id` AND `is_active = True` AND `id != 'user'`
+- 对每个成员（**排除 coordinator**——coordinator binding 由 `_create_run_and_request` 已有路径创建）：
+  - 若 `SessionBinding(task_id, agent_profile_id)` 已存在 → skip（idempotent）
+  - 否则 INSERT：`status='sleeping'`, `external_session_id=None`, `metadata_json='{}'`
+- 同一 session.begin() 事务里；和原 coordinator 创建原子提交
+
+**关键设计选择**：
+
+- **Eager 的是 binding 行，不是 Claude provider session**。`external_session_id=None` 意味着 Claude CLI 子进程仍然 lazy spawn——`dispatcher.execute` 第一次 dispatch 某个 role 时才 `provider.create_session()`。避免冷启动时 N 个 Claude 子进程同时拉起。
+- **老 task 不受影响**。`_seed_member_bindings` 只在 `_bootstrap_task_in_session` 的"新 task"分支跑（line 95 的 `existing is not None` 早返回）。现有 task 没有 binding 的，**用户自己删**——harness doc 14 节记了这个 followup。
+- **Coordinator 的 binding 仍由原路径创建**（避免双源）。`_create_run_and_request` 是 coordinator binding 的 single source of truth。
+
+**测试**（[tests/test_control_plane_service.py](backend/tests/test_control_plane_service.py)）：
+
+- 新增 `test_bootstrap_eagerly_registers_bindings_for_active_group_members`：fixture 有 3 个 active 群成员 → bootstrap 后 3 条 binding 各就位，非 coordinator 的 `status='sleeping'` + `external_session_id=None`
+- 新增 `test_bootstrap_member_bindings_are_idempotent`：re-bootstrap 后 binding 数量不变（不重复 INSERT）
+- 修复 3 个老 test：原本 `select(SessionBinding).where(task_id=...).scalar_one()` 在新设计下返回 3 行报 `MultipleResultsFound`，已改为按 `(task_id, agent_profile_id='coordinator')` 过滤
+
+**UI / API 收益**（已有，无需改前端）：
+
+- `GET /api/v1/tasks/{id}/control-plane` 现在返回 3 个 `session_bindings` 槽（而不是 1 个）
+- 每个 binding 显式标 `status='sleeping'` 或 `'running'`，UI 能列出"等首次调度"的角色
+- Dispatcher 决策时 `target_profile_id` 命中现有 binding 即可（不再 lazy-create 触发延迟）
+
+**未改**：
+
+- 没改 `dispatcher.execute` 的 lazy session 创建逻辑
+- 没改 `_create_run_and_request` 的 binding 创建路径（coordinator 仍走原路径）
+- 没改任何 prompt 模板或 Pydantic 模型
+
 ## 12. 后续建议优先级
 
 1. 增加数据库 schema version 和 Alembic/等价 migration，消除启动时手写 ALTER。
