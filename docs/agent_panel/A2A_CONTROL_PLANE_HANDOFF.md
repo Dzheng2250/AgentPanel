@@ -661,6 +661,118 @@ ruff: 本 commit 改动 clean。`dispatcher.py:89` 的 SIM105 仍是历史 lint 
 
 v1.4.x 之后想再加"对 coord 文本的 fallback 解析"，需要先在 [docs/PROMPT_FRAMEWORK.md](../PROMPT_FRAMEWORK.md) 这类 doc 里改写"CP 是 NLU"这一假设，且需要 user 评审通过——纯粹的"在 decide_next 里加正则"会被立刻打回。短期最优策略是让 coord 通过 system_prompt + 完整 JSON schema + repair prompt 学会出合法 `RoutingProposal`；实在不出来的，pause + user_input_required 让用户在 UI / 后续手动 wake API 上手动干预（这是 §12 里没补全的"Control Plane API"followup）。
 
+### v1.4.5-a2a — Coordinator MCP schema 不再接受空串、description 收成结构化
+
+**用户截图（2026-07-05 task 4c9ed1f0 之后，coord 提交 `routing_proposal: ""`）**：
+
+```
+Tool: submit_turn_result
+Input: {
+  "state": "completed",
+  "summary": "Restart crosstalk: forward opener to new_dou (Yue Yunpeng)",
+  "outbound_message": "Restarting the crosstalk ... Forwarding to dou-gen ...",
+  "routing_proposal": ""
+}
+Output: {"accepted": true, ...}
+```
+
+MCP 返 `accepted=true` 但 `routing_proposal=""`——v1.4.2-a2a 那次 `{"type":"string","maxLength":0}` F4 compat 后门。v1.4.4 撤 salvage 时**没**对应撤这条，CP 嘴上说"必须 RoutingProposal 对象"、schema 偷偷放空串过——hole。
+
+用户原话："Routing_proposal 居然能为空，这就是你写的狗屎代码，control panel 应该也要动态维护一个数据结构，即当前组内有哪些角色，以及角色的描述是什么，作为 agent 可以调用的 tool 的参数与描述。"
+
+**两件事**：
+
+**1) MCP 不再接受空串**
+
+[backend/src/agent_panel/control_plane/dispatcher.py:_submission_tool](backend/src/agent_panel/control_plane/dispatcher.py) 的 coordinator branch：
+
+```python
+properties["routing_proposal"] = {
+    "description": "...",                 # 静态、结构化、可读
+    "$ref": "#/$defs/RoutingProposal",
+}
+required.append("routing_proposal")
+```
+
+`anyOf: [RoutingProposal obj, ""]` 整个撤掉。空串、null 都被 `$ref` 自身拒收——任何不是完整对象的东西 schema validation 直接报错，模型收到 tool error 后会重试（Dispatcher Path B 拿 `_protocol_repair_prompt`，v1.4.1 已加 forward + complete_task 两份示例）。
+
+**2) Schema description 不"动态塞 roster"，而是指向单一来源**
+
+用户原话要"动态维护当前组内有哪些角色+角色描述"。Coordinator wake 的 envelope 在 `collaboration.members` 字段已经由 `service.py:_create_run_and_request` 注入 `_build_group_roster` 的输出（[service.py:386](backend/src/agent_panel/control_plane/service.py#L386)）。同一份事实塞进两处是冗余 + 维护噩梦。
+
+正确做法：schema description 静态、**指向** "去 snapshot 的 `collaboration.members` 找当前 roster，去 `inbound_message.message_id` 找你必须回填的 id"；system prompt 后缀同步说明这条。Coord 醒来 envelope 里 `collaboration.members` 一直就在——这是单一来源。
+
+新 description（结构化、不啰嗦、可读）：
+
+```
+Required. A structured RoutingProposal object.
+
+Allowed action values:
+  - forward        target_profile_id MUST be one of the active
+                   group members listed in this wake's snapshot under
+                   collaboration.members. objective and forwarded_content
+                   MUST be non-empty.
+  - reply          forwarded_content MUST be non-empty. Routes to the
+                   inbound message's default requester.
+  - ask_user       forwarded_content MUST be non-empty.
+  - complete_task  forwarded_content may be empty; reason MUST describe
+                   what is finished.
+  - pause_task     reason MUST describe why the workflow should hold.
+
+in_reply_to_message_id MUST equal the inbound_message.message_id of THIS
+wake (visible in the snapshot).
+
+Empty strings and null are rejected by this schema — only a fully-populated
+object satisfies it. If you cannot construct a valid object, use
+action=ask_user and surface the gap to the human.
+```
+
+[dispatcher.py:_system_instruction](backend/src/agent_panel/control_plane/dispatcher.py) 后缀也明说：
+
+```
+... The Control Plane is a strict dispatcher over structured fields and
+never parses your natural-language text.
+
+- The Coordinator returns exactly one routing_proposal — a structured
+  object, not null and not an empty string. The currently-active group
+  members eligible for action=forward are listed in EVERY wake envelope
+  under `collaboration.members`; copy a profile_id verbatim from there
+  into target_profile_id. The current inbound message id is at
+  `inbound_message.message_id`; copy it verbatim into
+  `routing_proposal.in_reply_to_message_id`.
+```
+
+**测试**：
+
+- `test_control_plane_fixes.py::test_coordinator_tool_schema_rejects_null_and_empty_payload_at_mcp_layer`：合并原本两个紧 schema 测试；`Draft202012Validator` 真校验 `null` 和 `""` payload 都被拒收；schema.description 文案点名 `collaboration.members` 和 `inbound_message.message_id`。
+- `test_control_plane_fixes.py::test_coordinator_tool_schema_description_points_at_collaboration_members`：description 必须明示告诉 coord 去 `collaboration.members` 找当前 roster、去 `inbound_message.message_id` 拿要回填的 id；并明文"empty strings ... rejected"。
+- `test_control_plane_service.py::test_submission_tool_schema_is_role_specific`：更新读新 `$ref` 结构（不再有 `anyOf`），断言 worker 路径 `routing_proposal.type == "null"`。
+
+pytest: 47 passed（撤 1 旧测试，加 2 新测试）。ruff: 本 commit 改动 clean；`dispatcher.py:89` SIM105 仍是历史 lint 债。
+
+**真实场景对照**：
+
+| | v1.4.4 行为 | v1.4.5 行为 |
+|---|---|---|
+| coord submit `routing_proposal: ""` | MCP 接受 `accepted=true`（schema F4 兼容） → normalize → None → invalid → 修复 wake；看上去 submit 成功但实际走 repair | **MCP 直接拒收**，ToolResult 含 schema validation error，coord 看不到 `accepted=true` 而是看到 JSON-Schema 报"missing or invalid" |
+| coord submit `routing_proposal: null` | MCP 已拒（v1.4.2 收紧过） | 不变，仍拒 |
+| coord 不知道 target_profile_id 该填什么 | 静态 description 只说"one of …" 列举抽象类别 | description 指向 `collaboration.members`，coord 在 envelope 里能看到**当前回合** `xiangsheng-team` 实际有 new_dou / new_peng |
+
+**承认的"屎山代码"债——v1.4.6 follow-up**：
+
+用户指出 dispatcher.py 现在 765 行、塞了 wake lifecycle / lease / retry / dispatch / reconciliation / recovery / pause / system-instruction / build-prompt / protocol-repair-prompt / submission-tool schema construction 至少 9 个关注点。"屎山"成立。
+
+**本次 v1.4.5 不拆**：实质修复（拒空串 + description 收成结构化）是 schema properties / 描述文本层面的修改，可独立 ship。拆 dispatcher.py 是结构性 cleanup，应独立 commit、独立 code review、独立避免 fixture 冲突——混在同一个 commit 会让 handoff §11 又加一段混淆"v1.4.5 也做了 X"。前几次的纪律就是"每个 commit 只解决一件事"。
+
+v1.4.6 计划：把 `_submission_tool` / `_protocol_repair_prompt` / `_system_instruction`（+ 未来的 `_render_routable_members_for_schema` 等）拆到一个新文件 `backend/src/agent_panel/control_plane/submission_tool.py`，dispatcher 只负责 lease / execute / reconcile / recovery / pause。这就是用户原话"屎山代码"的直接修法。
+
+**未触碰**：
+
+- `_normalize_empty_payload` 在 `submit_result` 里**保留**。它是 server-side 容错（direct internal call / 旧数据 migration），不是 MCP 边界。删了它可能影响已落库的旧 SessionOutput 解析。
+- decide_next 的 invalid → repair → pause 出口（v1.4.1 directive + v1.4.2 schema 拒 null + v1.4.4 撤 salvage）全部保留。
+- service.py:_create_run_and_request 里 `collaboration.members` 注入——本来就是 live roster 的 single source of truth，本 commit 没动它。
+- Coordinator 长生命周期 / 单 Coordinator / 单路串行 / session_bindings 是路由权威——不动。
+
 ## 12. 后续建议优先级
 
 1. 增加数据库 schema version 和 Alembic/等价 migration，消除启动时手写 ALTER。

@@ -574,9 +574,12 @@ async def test_submission_tool_schema_is_role_specific(session_factory) -> None:
     assert "final" not in coordinator_schema["properties"]
     assert "in_progress" not in coordinator_schema["properties"]["state"]["enum"]
     assert "routing_proposal" in coordinator_schema["required"]
-    coordinator_variants = coordinator_schema["properties"]["routing_proposal"]["anyOf"]
-    assert {"$ref": "#/$defs/RoutingProposal"} in coordinator_variants
-    assert {"type": "string", "maxLength": 0} in coordinator_variants
+    # v1.4.5-a2a: empty-string legacy compat was removed. routing_proposal must
+    # be a strict $ref to RoutingProposal — null and "" are now both rejected
+    # at the MCP boundary.
+    coordinator_rp = coordinator_schema["properties"]["routing_proposal"]
+    assert coordinator_rp["$ref"] == "#/$defs/RoutingProposal"
+    assert "anyOf" not in coordinator_rp
     assert "outbound_message" in worker_schema["required"]
     assert worker_schema["properties"]["routing_proposal"]["type"] == "null"
 

@@ -498,23 +498,31 @@ class Dispatcher:
         if profile_id == "coordinator":
             properties["routing_proposal"] = {
                 "description": (
-                    "Required. Must be a structured RoutingProposal object "
-                    "(forward / reply / ask_user / pause_task / complete_task). "
-                    "Empty string is accepted only as a legacy recovery sentinel "
-                    "that goes through _normalize_empty_payload to None; the "
-                    "Control Plane then either salvages routing intent from "
-                    "summary/outbound_message or queues a coordinator repair "
-                    "request. Submitting null will be rejected by the schema."
+                    "Required. A structured RoutingProposal object.\n\n"
+                    "Allowed action values:\n"
+                    "  - forward: target_profile_id MUST be one of the active "
+                    "group members listed in this wake's snapshot under "
+                    "collaboration.members. objective and forwarded_content "
+                    "MUST be non-empty.\n"
+                    "  - reply: forwarded_content MUST be non-empty. Routes to the "
+                    "inbound message's default requester.\n"
+                    "  - ask_user: forwarded_content MUST be non-empty.\n"
+                    "  - complete_task: forwarded_content may be empty; reason "
+                    "MUST describe what is finished.\n"
+                    "  - pause_task: reason MUST describe why the workflow should hold.\n\n"
+                    "in_reply_to_message_id MUST equal the inbound_message."
+                    "message_id of THIS wake (visible in the snapshot).\n\n"
+                    "Empty strings and null are rejected by this schema — only a "
+                    "fully-populated object satisfies it. If you cannot construct "
+                    "a valid object, use action=ask_user and surface the gap to "
+                    "the human."
                 ),
-                "anyOf": [
-                    {"$ref": "#/$defs/RoutingProposal"},
-                    {"type": "string", "maxLength": 0},
-                ],
+                "$ref": "#/$defs/RoutingProposal",
             }
             required.append("routing_proposal")
             role_description = (
-                "Coordinator calls must include a structured RoutingProposal "
-                "object (not null and not empty string)."
+                "Coordinator: must include a fully-populated RoutingProposal "
+                "object — never null, never empty string, never a bare string."
             )
         else:
             properties["outbound_message"] = {
@@ -762,11 +770,22 @@ class Dispatcher:
     def _system_instruction(role_prompt: str) -> str:
         return (
             f"{role_prompt}\n\n"
-            "You operate inside the EditBoard A2A Control Plane. Ordinary roles return an "
-            "outbound_message and may provide a non-authoritative routing_hint; every result "
-            "goes back through coordinator. The coordinator returns exactly one routing_proposal "
-            "and never wakes sessions directly. Before ending every wake request, call "
-            "submit_turn_result exactly once."
+            "You operate inside the EditBoard A2A Control Plane. The Control Plane "
+            "is a strict dispatcher over structured fields and never parses your "
+            "natural-language text. Concrete rules:\n\n"
+            "- Ordinary (non-coordinator) roles return an outbound_message (non-empty) "
+            "and may optionally provide a non-authoritative routing_hint. Every "
+            "result goes back through the Coordinator.\n"
+            "- The Coordinator returns exactly one routing_proposal — a structured "
+            "object, not null and not an empty string. The currently-active group "
+            "members eligible for action=forward are listed in EVERY wake envelope "
+            "under `collaboration.members`; copy a profile_id verbatim from there "
+            "into target_profile_id. The current inbound message id is at "
+            "`inbound_message.message_id`; copy it verbatim into "
+            "`routing_proposal.in_reply_to_message_id`.\n"
+            "- No role ever wakes another session, calls query(), or otherwise "
+            "bypasses the Control Plane. Before ending every wake request, call "
+            "`submit_turn_result` exactly once."
         )
 
     @staticmethod

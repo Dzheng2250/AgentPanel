@@ -330,34 +330,29 @@ async def test_submit_result_tolerates_empty_routing_proposal_string(
 
 
 @pytest.mark.asyncio
-async def test_coordinator_tool_schema_routes_empty_legacy_value_to_handler(
+async def test_coordinator_tool_schema_rejects_null_and_empty_payload_at_mcp_layer(
     session_factory,
 ) -> None:
-    dispatcher = Dispatcher(session_factory, ControlPlaneService(session_factory))
-    schema = dispatcher._submission_tool("coordinator").input_schema
-    variants = schema["properties"]["routing_proposal"]["anyOf"]
-
-    assert {"$ref": "#/$defs/RoutingProposal"} in variants
-    assert {"type": "string", "maxLength": 0} in variants
-    assert "routing_proposal" in schema["required"]
-    # v1.4.2-a2a: null is no longer accepted at the MCP boundary. Empty string
-    # is the only legacy compat sentinel — it goes through _normalize_empty_payload
-    # to None and then either salvage or repair wakes the right role.
-    assert {"type": "null"} not in variants
-
-
-@pytest.mark.asyncio
-async def test_coordinator_tool_schema_rejects_null_payload_at_mcp_layer(
-    session_factory,
-) -> None:
-    """Coordinator MCP schema must reject routing_proposal=null outright.
-    Pair with the salvage safety net: schema rejects null so Claude cannot
-    keep submitting null and getting accepted=True.
+    """v1.4.5-a2a: the Coordinator's submit_turn_result MCP schema must
+    reject BOTH null and empty string for routing_proposal. Returning
+    accepted=true on a payload where routing_proposal="" was the bug in the
+    user's 2026-07-05 screenshot — empty was admitted as a legacy compat
+    sentinel and made the call look successful while the Control Plane
+    would treat it as missing. CP is strictly deterministic; both null
+    and "" are now refused at the MCP boundary.
     """
     from jsonschema import Draft202012Validator
 
     dispatcher = Dispatcher(session_factory, ControlPlaneService(session_factory))
     schema = dispatcher._submission_tool("coordinator").input_schema
+    coordinator_rp = schema["properties"]["routing_proposal"]
+
+    # v1.4.5-a2a: routing_proposal is a strict $ref to RoutingProposal.
+    # Both null and "" are rejected by that ref alone. The legacy
+    # anyOf: [obj, ""] entry for F4 compat has been removed.
+    assert coordinator_rp["$ref"] == "#/$defs/RoutingProposal"
+    assert "anyOf" not in coordinator_rp
+    assert "routing_proposal" in schema["required"]
 
     object_payload = {
         "state": "completed",
@@ -371,24 +366,55 @@ async def test_coordinator_tool_schema_rejects_null_payload_at_mcp_layer(
             "reason": "Lead opener",
         },
     }
-    empty_string_payload = {
-        "state": "completed",
-        "summary": "I have no decision",
-        "routing_proposal": "",
-    }
     null_payload = {
         "state": "completed",
         "summary": "I have no decision",
         "routing_proposal": None,
     }
+    empty_string_payload = {
+        "state": "completed",
+        "summary": "I have no decision",
+        "routing_proposal": "",
+    }
 
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema).validate(object_payload)
-    Draft202012Validator(schema).validate(empty_string_payload)
 
     null_errors = list(Draft202012Validator(schema).iter_errors(null_payload))
     assert null_errors, (
         "expected schema to reject routing_proposal=null but it accepted the payload"
+    )
+
+    empty_errors = list(Draft202012Validator(schema).iter_errors(empty_string_payload))
+    assert empty_errors, (
+        "expected schema to reject routing_proposal='' but it accepted the payload"
+    )
+
+
+@pytest.mark.asyncio
+async def test_coordinator_tool_schema_description_points_at_collaboration_members(
+    session_factory,
+) -> None:
+    """The routing_proposal schema description must tell the Coordinator where
+    to find the live roster of eligible forward targets — collaboration.members
+    in the wake snapshot — instead of trying to inline a dynamic roster into
+    the schema description. This keeps the schema-static and the runtime
+    data single-sourced.
+    """
+    dispatcher = Dispatcher(session_factory, ControlPlaneService(session_factory))
+    schema = dispatcher._submission_tool("coordinator").input_schema
+    description = schema["properties"]["routing_proposal"]["description"]
+
+    assert "collaboration.members" in description, (
+        "Coordinator must be told to read collaboration.members from the wake "
+        "snapshot for the live eligible forward targets"
+    )
+    assert "inbound_message.message_id" in description, (
+        "Coordinator must be told where to find the inbound message id it must "
+        "echo into routing_proposal.in_reply_to_message_id"
+    )
+    assert '""' not in description and "empty strings" in description.lower(), (
+        "description must explicitly call out empty-string rejection"
     )
 
 
