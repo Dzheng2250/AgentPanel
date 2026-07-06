@@ -362,7 +362,6 @@ class Dispatcher:
             )
         if not submitted:
             await self.mark_protocol_invalid(request.id)
-            await provider.close_session(session_ref)
 
     @staticmethod
     def _protocol_repair_prompt(profile_id: str, snapshot: ContextSnapshot) -> str:
@@ -546,22 +545,8 @@ class Dispatcher:
             request.last_error_json = json.dumps({"code": "protocol_invalid"})
             binding = await session.get(SessionBinding, request.target_session_binding_id)
             if binding:
-                external_session_id = binding.external_session_id
                 binding.status = BindingState.SLEEPING.value
                 binding.current_request_id = None
-                binding.external_session_id = None
-                binding.metadata_json = "{}"
-                if external_session_id:
-                    provider_session = (
-                        await session.execute(
-                            select(AgentSession).where(
-                                AgentSession.session_id == external_session_id
-                            )
-                        )
-                    ).scalar_one_or_none()
-                    if provider_session is not None:
-                        provider_session.is_active = False
-                        provider_session.last_active_at = _utcnow()
             existing = (
                 await session.execute(
                     select(SessionOutput).where(SessionOutput.wake_request_id == request.id)

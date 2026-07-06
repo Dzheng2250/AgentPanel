@@ -12,7 +12,9 @@ from agent_panel.backends import (
     ProviderError,
     ProviderSessionRef,
     RuntimeEvent,
+    RuntimeTool,
     SessionCreateRequest,
+    TurnExecutionContext,
     TurnRequest,
     available_backends,
     get_provider,
@@ -247,6 +249,191 @@ async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
         "usage",
         "completed",
     ]
+
+
+@pytest.mark.asyncio
+async def test_claude_provider_exposes_runtime_tools_as_mcp_allowed_tools(monkeypatch):
+    seen_options = []
+
+    class Options:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+            seen_options.append(kwargs)
+
+    class Client:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            return None
+
+        async def disconnect(self):
+            return None
+
+    def sdk_tool(name, description, input_schema):
+        def decorate(fn):
+            return SimpleNamespace(
+                name=name,
+                description=description,
+                input_schema=input_schema,
+                fn=fn,
+            )
+
+        return decorate
+
+    def create_sdk_mcp_server(name, version, tools):
+        return {"name": name, "version": version, "tools": tools}
+
+    sdk = SimpleNamespace(
+        ClaudeAgentOptions=Options,
+        ClaudeSDKClient=Client,
+        create_sdk_mcp_server=create_sdk_mcp_server,
+        tool=sdk_tool,
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+
+    async def handler(args, context):
+        return {"accepted": True}
+
+    runtime_tool = RuntimeTool(
+        name="submit_turn_result",
+        description="Submit one authoritative result.",
+        input_schema={"type": "object"},
+        handler=handler,
+    )
+
+    provider = ClaudeCodeProvider()
+    await provider.create_session(
+        SessionCreateRequest(
+            profile_id="coordinator",
+            cwd="D:/workspace",
+            task_id="T-1",
+            system_instruction="role",
+            runtime_tools=(runtime_tool,),
+        )
+    )
+
+    assert "tools" not in seen_options[0]
+    assert seen_options[0]["allowed_tools"] == ["mcp__editboard__submit_turn_result"]
+    assert "disallowed_tools" not in seen_options[0]
+    assert "editboard" in seen_options[0]["mcp_servers"]
+
+
+@pytest.mark.asyncio
+async def test_claude_provider_rebuilds_cached_client_when_runtime_tools_change(monkeypatch):
+    seen_options = []
+    disconnected = 0
+
+    class Options:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+            seen_options.append(kwargs)
+
+    class ResultMessage:
+        session_id = "sid"
+        is_error = False
+        errors = []
+        subtype = "success"
+        duration_ms = 1
+        num_turns = 1
+        total_cost_usd = 0
+        usage = {}
+        result = "done"
+
+    class AssistantMessage:
+        content = []
+
+    class TextBlock:
+        pass
+
+    class ToolUseBlock:
+        pass
+
+    class ToolResultBlock:
+        pass
+
+    class Client:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            return None
+
+        async def disconnect(self):
+            nonlocal disconnected
+            disconnected += 1
+
+        async def query(self, prompt):
+            return None
+
+        async def receive_response(self):
+            yield ResultMessage()
+
+    def sdk_tool(name, description, input_schema):
+        def decorate(fn):
+            return SimpleNamespace(name=name, fn=fn)
+
+        return decorate
+
+    def create_sdk_mcp_server(name, version, tools):
+        return {"name": name, "version": version, "tools": tools}
+
+    sdk = SimpleNamespace(
+        AssistantMessage=AssistantMessage,
+        ClaudeAgentOptions=Options,
+        ClaudeSDKClient=Client,
+        ResultMessage=ResultMessage,
+        TextBlock=TextBlock,
+        ToolUseBlock=ToolUseBlock,
+        ToolResultBlock=ToolResultBlock,
+        create_sdk_mcp_server=create_sdk_mcp_server,
+        tool=sdk_tool,
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+
+    async def handler(args, context):
+        return {"accepted": True}
+
+    runtime_tool = RuntimeTool(
+        name="submit_turn_result",
+        description="Submit one authoritative result.",
+        input_schema={"type": "object"},
+        handler=handler,
+    )
+    context = TurnExecutionContext(
+        task_id="T-1",
+        agent_run_id="run-1",
+        wake_request_id="wake-1",
+        session_binding_id="binding-1",
+        profile_id="coordinator",
+        state_version=1,
+    )
+
+    provider = ClaudeCodeProvider()
+    ref = await provider.create_session(
+        SessionCreateRequest(profile_id="coordinator", cwd="D:/workspace", task_id="T-1")
+    )
+    events = [
+        event
+        async for event in provider.run_turn(
+            ref,
+            TurnRequest(
+                prompt="must submit",
+                runtime_tools=(runtime_tool,),
+                execution_context=context,
+            ),
+        )
+    ]
+
+    assert len(seen_options) == 2
+    assert disconnected == 1
+    assert "tools" not in seen_options[0]
+    assert seen_options[1]["resume"] == ref.external_id
+    assert "tools" not in seen_options[1]
+    assert seen_options[1]["allowed_tools"] == ["mcp__editboard__submit_turn_result"]
+    assert "disallowed_tools" not in seen_options[1]
+    assert "editboard" in seen_options[1]["mcp_servers"]
+    assert [event.type for event in events] == ["completed"]
 
 
 @pytest.mark.asyncio

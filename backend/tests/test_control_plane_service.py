@@ -675,15 +675,19 @@ async def test_submission_tool_schema_is_role_specific(session_factory) -> None:
 
     assert "final" not in coordinator_schema["properties"]
     assert "in_progress" not in coordinator_schema["properties"]["state"]["enum"]
-    assert "routing_proposal" in coordinator_schema["required"]
-    # v1.4.5-a2a: empty-string legacy compat was removed. routing_proposal must
-    # be a strict $ref to RoutingProposal — null and "" are now both rejected
-    # at the MCP boundary.
-    coordinator_rp = coordinator_schema["properties"]["routing_proposal"]
-    assert coordinator_rp["$ref"] == "#/$defs/RoutingProposal"
-    assert "anyOf" not in coordinator_rp
+    assert "routing_action" in coordinator_schema["required"]
+    assert "reason" in coordinator_schema["required"]
+    assert "routing_proposal" not in coordinator_schema["properties"]
+    assert "routing_proposal" not in coordinator_schema.get("required", [])
     assert "outbound_message" not in coordinator_schema["properties"]
     assert "routing_hint" not in coordinator_schema["properties"]
+    assert coordinator_schema["properties"]["routing_action"]["enum"] == [
+        "forward",
+        "reply",
+        "ask_user",
+        "complete_task",
+        "pause_task",
+    ]
     assert "outbound_message" in worker_schema["required"]
     assert "routing_proposal" not in worker_schema["properties"]
     assert "routing_proposal" not in worker_schema.get("required", [])

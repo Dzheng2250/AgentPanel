@@ -64,7 +64,6 @@ from agent_panel.db.control_plane_models import (
 from agent_panel.db.models import (
     AgentGroupMembership,
     AgentProfile,
-    AgentSession,
     Message,
     Task,
     _utcnow,
@@ -901,20 +900,8 @@ class ControlPlaneService:
             failed_run.finished_at = failed_run.finished_at or _utcnow()
             failed_run.updated_at = _utcnow()
         if binding is not None:
-            external_session_id = binding.external_session_id
-            binding.external_session_id = None
-            binding.metadata_json = "{}"
             binding.status = BindingState.SLEEPING.value
             binding.current_request_id = None
-            if external_session_id:
-                provider_session = (
-                    await session.execute(
-                        select(AgentSession).where(AgentSession.session_id == external_session_id)
-                    )
-                ).scalar_one_or_none()
-                if provider_session is not None:
-                    provider_session.is_active = False
-                    provider_session.last_active_at = _utcnow()
         session.add(
             WorkflowEvent(
                 task_id=task.id,
@@ -1040,22 +1027,8 @@ class ControlPlaneService:
                         else {}
                     )
                     if last_error.get("code") == "protocol_invalid":
-                        external_session_id = binding.external_session_id
-                        binding.external_session_id = None
-                        binding.metadata_json = "{}"
                         binding.status = BindingState.SLEEPING.value
                         binding.current_request_id = None
-                        if external_session_id:
-                            provider_session = (
-                                await session.execute(
-                                    select(AgentSession).where(
-                                        AgentSession.session_id == external_session_id
-                                    )
-                                )
-                            ).scalar_one_or_none()
-                            if provider_session is not None:
-                                provider_session.is_active = False
-                                provider_session.last_active_at = _utcnow()
                 session.add(
                     WorkflowEvent(
                         task_id=task.id,

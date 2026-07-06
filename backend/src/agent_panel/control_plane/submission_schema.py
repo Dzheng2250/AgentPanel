@@ -4,13 +4,6 @@ The dispatcher produces one of two role-specific tool schemas depending on
 whether the bound session belongs to the coordinator or a worker. The
 ``SubmissionSchemaBuilder`` class encapsulates that branching so the
 dispatcher does not have to inline 100 lines of dict construction.
-
-Behavior contract — every change to this file MUST keep the output of
-``build(profile_id, allowed_targets)`` byte-equivalent (modulo the
-``final``-field removal that is also applied to the base schema) to the
-schema the dispatcher used to build inline. The
-``test_control_plane_fixes.py`` and ``test_control_plane_service.py``
-test suites assert the public surface; do not relax them.
 """
 
 from __future__ import annotations
@@ -23,7 +16,7 @@ from agent_panel.control_plane.constants import (
     RunState,
 )
 from agent_panel.control_plane.prompts import (
-    ROUTING_PROPOSAL_SCHEMA_DESCRIPTION,
+    COORDINATOR_ROUTING_ACTION_DESCRIPTION,
     WORKER_OUTBOUND_MESSAGE_DESCRIPTION,
 )
 
@@ -38,13 +31,11 @@ _ALLOWED_STATE_VALUES: list[str] = [
     RunState.REJECTED.value,
 ]
 
+_ROUTING_ACTION_VALUES: list[str] = [item.value for item in RoutingAction]
+
 
 class SubmissionSchemaBuilder:
-    """Builds the role-specific ``submit_turn_result`` JSON Schema.
-
-    Wraps a base schema (``SessionResult.model_json_schema()``) and
-    applies the coordinator / worker variants on top.
-    """
+    """Builds the role-specific ``submit_turn_result`` JSON Schema."""
 
     def __init__(self, base_schema: dict):
         self._base = base_schema
@@ -57,72 +48,75 @@ class SubmissionSchemaBuilder:
     def build_for_coordinator(self, allowed_targets: list[str]) -> dict:
         """Schema for the coordinator's ``submit_turn_result`` tool.
 
-        - Drops the deprecated ``final`` field.
-        - Restricts the ``state`` enum to the five values an LLM may emit.
-        - Removes ``in_reply_to_message_id`` from the ``RoutingProposal``
-          schema entirely (the service stamps it from
-          ``WakeRequest.route_message_id``).
-        - Adds an ``allOf`` with action-conditional required fields.
-        - Restricts ``target_profile_id`` to the active task members.
+        Coordinator inputs are intentionally flat. The LLM never sees or fills
+        the internal nested ``routing_proposal`` object; the service builds it
+        deterministically from these top-level fields and injects correlation
+        metadata.
         """
         schema = deepcopy(self._base)
         properties = schema["properties"]
         properties.pop("final", None)
+        properties.pop("outbound_message", None)
+        properties.pop("routing_hint", None)
+        properties.pop("routing_proposal", None)
         properties["state"]["enum"] = list(_ALLOWED_STATE_VALUES)
         required = list(dict.fromkeys(schema.setdefault("required", [])))
-        schema["required"] = required
+        for hidden_field in ("outbound_message", "routing_hint", "routing_proposal"):
+            if hidden_field in required:
+                required.remove(hidden_field)
 
-        routing_def = schema["$defs"]["RoutingProposal"]
-        routing_properties = routing_def["properties"]
-        routing_def["allOf"] = [
-            {
-                "if": {"properties": {"action": {"const": RoutingAction.FORWARD.value}}},
-                "then": {"required": ["target_profile_id", "objective", "forwarded_content"]},
-            },
-            {
-                "if": {"properties": {"action": {"const": RoutingAction.REPLY.value}}},
-                "then": {"required": ["objective", "forwarded_content"]},
-            },
-            {
-                "if": {"properties": {"action": {"const": RoutingAction.ASK_USER.value}}},
-                "then": {"required": ["forwarded_content"]},
-            },
-        ]
-        routing_properties.pop("in_reply_to_message_id", None)
-        routing_required = routing_def.setdefault("required", [])
-        if "in_reply_to_message_id" in routing_required:
-            routing_required.remove("in_reply_to_message_id")
-        routing_properties["target_profile_id"] = {
+        properties["routing_action"] = {
+            "type": "string",
+            "enum": _ROUTING_ACTION_VALUES,
+            "description": COORDINATOR_ROUTING_ACTION_DESCRIPTION,
+        }
+        properties["target_profile_id"] = {
             "anyOf": [
                 {"type": "string", "enum": allowed_targets},
                 {"type": "null"},
             ],
             "description": (
-                "For action=forward, this MUST be one of the exact registered "
-                f"profile_id values for this task: {allowed_targets}. Do not use "
-                "display names, natural-language role names, or guessed aliases."
+                "Only for routing_action=forward. Must be copied exactly from "
+                f"the registered profile_id list for this task: {allowed_targets}."
             ),
         }
-        properties.pop("outbound_message", None)
-        properties.pop("routing_hint", None)
-        for hidden_field in ("outbound_message", "routing_hint"):
-            if hidden_field in required:
-                required.remove(hidden_field)
-        properties["routing_proposal"] = {
-            "description": ROUTING_PROPOSAL_SCHEMA_DESCRIPTION,
-            "$ref": "#/$defs/RoutingProposal",
+        properties["objective"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": "Required for forward/reply. One concrete objective for the recipient.",
         }
-        if "routing_proposal" not in required:
-            required.append("routing_proposal")
+        properties["forwarded_content"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": "Required for forward/reply/ask_user. Complete content to deliver.",
+        }
+        properties["reason"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": "Required. Brief deterministic reason for this routing decision.",
+        }
+        for field in ("routing_action", "reason"):
+            if field not in required:
+                required.append(field)
+        schema["required"] = required
+        schema["allOf"] = [
+            {
+                "if": {"properties": {"routing_action": {"const": RoutingAction.FORWARD.value}}},
+                "then": {"required": ["target_profile_id", "objective", "forwarded_content"]},
+            },
+            {
+                "if": {"properties": {"routing_action": {"const": RoutingAction.REPLY.value}}},
+                "then": {"required": ["objective", "forwarded_content"]},
+            },
+            {
+                "if": {"properties": {"routing_action": {"const": RoutingAction.ASK_USER.value}}},
+                "then": {"required": ["forwarded_content"]},
+            },
+        ]
         return schema
 
     def build_for_worker(self) -> dict:
-        """Schema for a non-coordinator worker's ``submit_turn_result`` tool.
-
-        - Requires ``outbound_message`` (non-empty).
-        - Hides ``routing_proposal`` completely (only coordinators decide routing).
-        - Drops the deprecated ``final`` field.
-        """
+        """Schema for a non-coordinator worker's ``submit_turn_result`` tool."""
         schema = deepcopy(self._base)
         properties = schema["properties"]
         properties.pop("final", None)

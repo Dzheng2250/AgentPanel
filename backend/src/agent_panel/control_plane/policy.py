@@ -56,4 +56,4 @@ DUPLICATE_ROUTING_THRESHOLD: int = 2
 #: Bump when the submit_turn_result schema changes; the dispatcher hashes
 #: the role's system_prompt with this string to decide whether the
 #: provider session must be recreated.
-TOOL_CONTRACT_VERSION: str = "submit-turn-result-v5"
+TOOL_CONTRACT_VERSION: str = "submit-turn-result-v8"

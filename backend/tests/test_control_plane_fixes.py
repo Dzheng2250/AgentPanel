@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from agent_panel.backends.types import ProviderCapabilities, ProviderSessionRef, RuntimeEvent
 from agent_panel.control_plane.dispatcher import Dispatcher
 from agent_panel.control_plane.service import ControlPlaneService
 from agent_panel.db.control_plane_models import (
@@ -316,16 +317,12 @@ async def test_submit_result_rejects_empty_routing_proposal_string(
 
 
 @pytest.mark.asyncio
-async def test_coordinator_tool_schema_rejects_null_and_empty_payload_at_mcp_layer(
-    session_factory,
-) -> None:
-    """v1.4.5-a2a: the Coordinator's submit_turn_result MCP schema must
-    reject BOTH null and empty string for routing_proposal. Returning
-    accepted=true on a payload where routing_proposal="" was the bug in the
-    user's 2026-07-05 screenshot — empty was admitted as a legacy compat
-    sentinel and made the call look successful while the Control Plane
-    would treat it as missing. CP is strictly deterministic; both null
-    and "" are now refused at the MCP boundary.
+async def test_coordinator_tool_schema_uses_flat_routing_fields(session_factory) -> None:
+    """Coordinator MCP schema must not expose nested routing_proposal.
+
+    Nested object fields caused repeated MCP-layer failures when the model sent
+    routing_proposal="". The model-facing contract is now flat; the service
+    assembles the internal RoutingProposal object.
     """
     from jsonschema import Draft202012Validator
 
@@ -350,90 +347,84 @@ async def test_coordinator_tool_schema_rejects_null_and_empty_payload_at_mcp_lay
         ),
     )
     schema = dispatcher._submission_tool("coordinator", snapshot).input_schema
-    coordinator_rp = schema["properties"]["routing_proposal"]
 
-    # v1.4.5-a2a: routing_proposal is a strict $ref to RoutingProposal.
-    # Both null and "" are rejected by that ref alone. The legacy
-    # anyOf: [obj, ""] entry for F4 compat has been removed.
-    assert coordinator_rp["$ref"] == "#/$defs/RoutingProposal"
-    assert "anyOf" not in coordinator_rp
-    assert "routing_proposal" in schema["required"]
+    assert "routing_proposal" not in schema["properties"]
+    assert "routing_proposal" not in schema.get("required", [])
+    assert "routing_action" in schema["required"]
+    assert "reason" in schema["required"]
 
-    object_payload = {
+    forward_payload = {
         "state": "completed",
         "summary": "Route to writer",
-        "routing_proposal": {
-            "action": "forward",
-            "target_profile_id": "writer",
-            "objective": "Lead the routine",
-            "forwarded_content": "The opener",
-            "reason": "Lead opener",
-        },
+        "routing_action": "forward",
+        "target_profile_id": "writer",
+        "objective": "Lead the routine",
+        "forwarded_content": "The opener",
+        "reason": "Lead opener",
     }
-    null_payload = {
+    missing_action_payload = {
         "state": "completed",
         "summary": "I have no decision",
-        "routing_proposal": None,
+        "reason": "No action selected",
     }
-    empty_string_payload = {
-        "state": "completed",
-        "summary": "I have no decision",
-        "routing_proposal": "",
-    }
-
-    missing_control_fields_payload = {
+    missing_forward_fields_payload = {
         "state": "completed",
         "summary": "Route to writer",
-        "routing_proposal": {
-            "action": "forward",
-            "target_profile_id": "writer",
-            "reason": "Lead opener",
-        },
+        "routing_action": "forward",
+        "reason": "Lead opener",
     }
+
     Draft202012Validator.check_schema(schema)
-    Draft202012Validator(schema).validate(object_payload)
-    target_schema = schema["$defs"]["RoutingProposal"]["properties"]["target_profile_id"]
+    Draft202012Validator(schema).validate(forward_payload)
+    target_schema = schema["properties"]["target_profile_id"]
     assert target_schema["anyOf"][0]["enum"] == ["reviewer", "writer"]
-    routing_properties = schema["$defs"]["RoutingProposal"]["properties"]
-    assert "in_reply_to_message_id" not in routing_properties
 
-    null_errors = list(Draft202012Validator(schema).iter_errors(null_payload))
-    assert null_errors, (
-        "expected schema to reject routing_proposal=null but it accepted the payload"
-    )
-
-    empty_errors = list(Draft202012Validator(schema).iter_errors(empty_string_payload))
-    assert empty_errors, "expected schema to reject routing_proposal='' but it accepted the payload"
+    missing_action_errors = list(Draft202012Validator(schema).iter_errors(missing_action_payload))
+    assert missing_action_errors, "expected schema to reject missing routing_action"
 
     missing_field_errors = list(
-        Draft202012Validator(schema).iter_errors(missing_control_fields_payload)
+        Draft202012Validator(schema).iter_errors(missing_forward_fields_payload)
     )
-    assert missing_field_errors, "expected schema to reject forward without control fields"
+    assert missing_field_errors, (
+        "expected schema to reject forward without target/objective/content"
+    )
 
 
 @pytest.mark.asyncio
-async def test_coordinator_tool_schema_description_points_at_collaboration_members(
+async def test_coordinator_tool_schema_target_profile_id_uses_dynamic_group_members(
     session_factory,
 ) -> None:
-    """The routing_proposal schema description must tell the Coordinator where
-    to find the live roster of eligible forward targets — collaboration.members
-    in the wake snapshot — instead of trying to inline a dynamic roster into
-    the schema description. This keeps the schema-static and the runtime
-    data single-sourced.
-    """
-    dispatcher = Dispatcher(session_factory, ControlPlaneService(session_factory))
-    schema = dispatcher._submission_tool("coordinator").input_schema
-    description = schema["properties"]["routing_proposal"]["description"]
+    """The MCP schema exposes exact selectable profile_id values to the model."""
+    from agent_panel.db.control_plane_models import ContextSnapshot
 
-    assert "collaboration.members" in description, (
-        "Coordinator must be told to read collaboration.members from the wake "
-        "snapshot for the live eligible forward targets"
+    dispatcher = Dispatcher(session_factory, ControlPlaneService(session_factory))
+    snapshot = ContextSnapshot(
+        task_id="task-1",
+        agent_run_id="run-1",
+        state_version=1,
+        content_json=json.dumps(
+            {
+                "collaboration": {
+                    "members": [
+                        {"profile_id": "coordinator"},
+                        {"profile_id": "writer"},
+                        {"profile_id": "reviewer"},
+                        {"profile_id": "user"},
+                    ]
+                }
+            }
+        ),
     )
-    assert "inbound_message.message_id" not in description
+    schema = dispatcher._submission_tool("coordinator", snapshot).input_schema
+    target_schema = schema["properties"]["target_profile_id"]
+    description = target_schema["description"]
+
+    assert target_schema["anyOf"][0]["enum"] == ["reviewer", "writer"]
+    assert "coordinator" not in target_schema["anyOf"][0]["enum"]
+    assert "user" not in target_schema["anyOf"][0]["enum"]
+    assert "registered profile_id" in description
+    assert "message_id" not in description
     assert "in_reply_to_message_id" not in description
-    assert '""' not in description and "empty strings" in description.lower(), (
-        "description must explicitly call out empty-string rejection"
-    )
 
 
 @pytest.mark.asyncio
@@ -448,7 +439,9 @@ async def test_protocol_repair_prompt_contains_exact_object_shape(session_factor
     )
     prompt = Dispatcher._protocol_repair_prompt("coordinator", snapshot)
 
-    assert '"routing_proposal": {' in prompt
+    assert '"routing_proposal"' not in prompt
+    assert '"routing_action": "forward"' in prompt
+    assert '"target_profile_id":' in prompt
     assert '"objective":' in prompt
     assert '"forwarded_content":' in prompt
     assert "in_reply_to_message_id" not in prompt
@@ -457,7 +450,7 @@ async def test_protocol_repair_prompt_contains_exact_object_shape(session_factor
     # v1.4.x: complete_task is the documented escape hatch when no legal
     # target exists. The repair prompt must show it so a stuck coordinator
     # has a concrete shape to copy instead of submitting null again.
-    assert '"action": "complete_task"' in prompt
+    assert '"routing_action": "complete_task"' in prompt
     assert "Forward:" in prompt
     assert "Complete_task:" in prompt
 
@@ -588,7 +581,7 @@ async def test_bad_coordinator_proposal_is_rejected_without_state_advance(
 
 
 @pytest.mark.asyncio
-async def test_protocol_exhaustion_retires_poisoned_provider_session(
+async def test_protocol_invalid_preserves_provider_session_binding(
     session_factory,
 ) -> None:
     service = ControlPlaneService(session_factory)
@@ -601,12 +594,12 @@ async def test_protocol_exhaustion_retires_poisoned_provider_session(
         request.status = "running"
         binding.status = "running"
         binding.current_request_id = request.id
-        binding.external_session_id = "poisoned-session"
-        binding.metadata_json = '{"prompt_version":"old"}'
+        binding.external_session_id = "recoverable-session"
+        binding.metadata_json = '{"prompt_version":"current"}'
         session.add(
             AgentSession(
                 agent_profile_id="coordinator",
-                session_id="poisoned-session",
+                session_id="recoverable-session",
                 cwd=".",
                 task_id="task-1",
             )
@@ -626,16 +619,105 @@ async def test_protocol_exhaustion_retires_poisoned_provider_session(
         ).scalar_one()
         provider_session = (
             await session.execute(
-                select(AgentSession).where(AgentSession.session_id == "poisoned-session")
+                select(AgentSession).where(AgentSession.session_id == "recoverable-session")
             )
         ).scalar_one()
-    assert binding.external_session_id is None
-    assert binding.metadata_json == "{}"
-    assert provider_session.is_active is False
+    assert binding.external_session_id == "recoverable-session"
+    assert binding.metadata_json == '{"prompt_version":"current"}'
+    assert binding.status == "sleeping"
+    assert binding.current_request_id is None
+    assert provider_session.is_active is True
 
 
 @pytest.mark.asyncio
-async def test_user_message_recovers_pre_fix_protocol_invalid_session(
+async def test_no_submit_turn_marks_protocol_invalid_without_closing_session(
+    session_factory,
+    monkeypatch,
+) -> None:
+    class NoSubmitProvider:
+        name = "claude-code"
+
+        def __init__(self) -> None:
+            self.created = 0
+            self.closed = 0
+            self.turns = 0
+
+        def capabilities(self):
+            return ProviderCapabilities()
+
+        async def health_check(self):
+            return True
+
+        async def create_session(self, request):
+            self.created += 1
+            return ProviderSessionRef(
+                provider="claude-code",
+                external_id="no-submit-session",
+                profile_id=request.profile_id,
+                cwd=request.cwd,
+                metadata={"model": "fake"},
+            )
+
+        async def restore_session(self, session):
+            return session
+
+        async def rename_session(self, session, title):
+            return session
+
+        async def run_turn(self, session, request):
+            self.turns += 1
+            yield RuntimeEvent("text_delta", "natural-language only")
+            yield RuntimeEvent("completed", {"total_cost_usd": 0, "duration_ms": 1})
+
+        async def cancel_turn(self, session):
+            return None
+
+        async def close_session(self, session):
+            self.closed += 1
+
+        async def list_sessions(self, *, task_id=None, profile_id=None):
+            return []
+
+    provider = NoSubmitProvider()
+    monkeypatch.setattr("agent_panel.control_plane.dispatcher.get_provider", lambda _: provider)
+    service = ControlPlaneService(session_factory)
+    request_id = await service.bootstrap_task("task-1")
+    dispatcher = Dispatcher(session_factory, service)
+
+    leased_id = await dispatcher.lease_next()
+    assert leased_id == request_id
+    await dispatcher.execute(request_id)
+
+    async with session_factory() as session:
+        request = await session.get(WakeRequest, request_id)
+        assert request is not None
+        binding = await session.get(SessionBinding, request.target_session_binding_id)
+        provider_session = (
+            await session.execute(
+                select(AgentSession).where(AgentSession.session_id == "no-submit-session")
+            )
+        ).scalar_one()
+        output = (
+            await session.execute(
+                select(SessionOutput).where(SessionOutput.wake_request_id == request_id)
+            )
+        ).scalar_one()
+
+    assert provider.created == 1
+    assert provider.turns == 2
+    assert provider.closed == 0
+    assert request.status == "failed"
+    assert request.repair_count == 1
+    assert binding is not None
+    assert binding.external_session_id == "no-submit-session"
+    assert binding.status == "sleeping"
+    assert binding.current_request_id is None
+    assert provider_session.is_active is True
+    assert output.protocol_status == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_user_message_recovers_protocol_invalid_without_replacing_session(
     session_factory,
 ) -> None:
     service = ControlPlaneService(session_factory)
@@ -653,7 +735,7 @@ async def test_user_message_recovers_pre_fix_protocol_invalid_session(
         request.last_error_json = '{"code":"protocol_invalid"}'
         binding.status = "sleeping"
         binding.external_session_id = "legacy-poisoned-session"
-        binding.metadata_json = '{"prompt_version":"old"}'
+        binding.metadata_json = '{"prompt_version":"current"}'
         session.add(
             AgentSession(
                 agent_profile_id="coordinator",
@@ -664,7 +746,7 @@ async def test_user_message_recovers_pre_fix_protocol_invalid_session(
         )
 
     new_request_id = await service.route_user_message(
-        task_id="task-1", content="Continue with a clean coordinator session"
+        task_id="task-1", content="Continue with the same coordinator session"
     )
 
     async with session_factory() as session:
@@ -677,9 +759,11 @@ async def test_user_message_recovers_pre_fix_protocol_invalid_session(
             )
         ).scalar_one()
     assert binding is not None
-    assert binding.external_session_id is None
+    assert binding.external_session_id == "legacy-poisoned-session"
+    assert binding.metadata_json == '{"prompt_version":"current"}'
     assert binding.status == "sleeping"
-    assert provider_session.is_active is False
+    assert binding.current_request_id is None
+    assert provider_session.is_active is True
     assert new_request.status == "pending"
 
 
@@ -739,6 +823,16 @@ async def test_protocol_invalid_replay_uses_failed_route_message_instead_of_new_
         failed_run.status_reason = "protocol_invalid"
         failed_run.finished_at = _utcnow()
         binding.status = "sleeping"
+        binding.external_session_id = "replay-coordinator-session"
+        binding.metadata_json = '{"prompt_version":"current"}'
+        session.add(
+            AgentSession(
+                agent_profile_id="coordinator",
+                session_id="replay-coordinator-session",
+                cwd=".",
+                task_id="task-1",
+            )
+        )
 
     replay_request_id = await service.route_user_message(task_id="task-1", content="继续推进")
 
@@ -760,11 +854,21 @@ async def test_protocol_invalid_replay_uses_failed_route_message_instead_of_new_
             .all()
         )
         workflow = await session.get(TaskWorkflow, "task-1")
+        binding = await session.get(SessionBinding, replay_request.target_session_binding_id)
+        provider_session = (
+            await session.execute(
+                select(AgentSession).where(AgentSession.session_id == "replay-coordinator-session")
+            )
+        ).scalar_one()
 
     assert replay_request.route_message_id == inbound.id
     assert replay_request.status == "pending"
     assert replay_run is not None
     assert replay_run.inbound_message_id == inbound.id
+    assert binding is not None
+    assert binding.external_session_id == "replay-coordinator-session"
+    assert binding.metadata_json == '{"prompt_version":"current"}'
+    assert provider_session.is_active is True
     assert user_requests == []
     assert workflow is not None
     assert workflow.status == "active"

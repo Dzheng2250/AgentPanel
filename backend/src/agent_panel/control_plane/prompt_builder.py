@@ -38,10 +38,7 @@ def build_protocol_repair_prompt(profile_id: str, snapshot: ContextSnapshot) -> 
         target = allowed_targets[0] if allowed_targets else "NO_REGISTERED_TARGET"
         forward_example = {
             **COORDINATOR_REPAIR_FORWARD_EXAMPLE,
-            "routing_proposal": {
-                **COORDINATOR_REPAIR_FORWARD_EXAMPLE["routing_proposal"],
-                "target_profile_id": target,
-            },
+            "target_profile_id": target,
         }
         complete_task_example = COORDINATOR_REPAIR_COMPLETE_TASK_EXAMPLE
         examples_block = (

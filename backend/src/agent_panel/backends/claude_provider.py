@@ -41,6 +41,7 @@ class ClaudeCodeProvider:
     def __init__(self) -> None:
         self._clients: dict[str, Any] = {}
         self._tool_scopes: dict[str, dict[str, Any]] = {}
+        self._client_tool_names: dict[str, tuple[str, ...]] = {}
         self._pending_titles: dict[str, tuple[str, str]] = {}
         self._titled_sessions: set[str] = set()
 
@@ -107,9 +108,16 @@ class ClaudeCodeProvider:
         new_session_id: str | None = None,
         runtime_tools: tuple[RuntimeTool, ...] = (),
     ):
+        tool_names = tuple(f"mcp__editboard__{item.name}" for item in runtime_tools)
         existing = self._clients.get(cache_key)
         if existing is not None:
-            return existing
+            if self._client_tool_names.get(cache_key, ()) == tool_names:
+                return existing
+            with contextlib.suppress(Exception):
+                await existing.disconnect()
+            self._clients.pop(cache_key, None)
+            self._tool_scopes.pop(cache_key, None)
+            self._client_tool_names.pop(cache_key, None)
 
         from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 
@@ -136,15 +144,19 @@ class ClaudeCodeProvider:
         await client.connect()
         self._clients[cache_key] = client
         self._tool_scopes[cache_key] = scope
+        self._client_tool_names[cache_key] = tool_names
         return client
 
     def _rekey(self, old_key: str, new_key: str) -> None:
         client = self._clients.pop(old_key, None)
         scope = self._tool_scopes.pop(old_key, None)
+        tool_names = self._client_tool_names.pop(old_key, None)
         if client is not None:
             self._clients[new_key] = client
         if scope is not None:
             self._tool_scopes[new_key] = scope
+        if tool_names is not None:
+            self._client_tool_names[new_key] = tool_names
 
     def _try_rename_session(self, session_id: str, title: str, cwd: str) -> bool:
         """Write a Claude transcript title; defer when the transcript does not exist yet."""
@@ -330,6 +342,7 @@ class ClaudeCodeProvider:
     async def close_session(self, session: ProviderSessionRef) -> None:
         client = self._clients.pop(session.external_id, None)
         self._tool_scopes.pop(session.external_id, None)
+        self._client_tool_names.pop(session.external_id, None)
         self._pending_titles.pop(session.external_id, None)
         self._titled_sessions.discard(session.external_id)
         if client is not None:
@@ -342,6 +355,7 @@ class ClaudeCodeProvider:
                 await client.disconnect()
             self._clients.pop(key, None)
             self._tool_scopes.pop(key, None)
+            self._client_tool_names.pop(key, None)
             self._pending_titles.pop(key, None)
             self._titled_sessions.discard(key)
 
