@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -42,25 +43,8 @@ def _deadline(minutes: int = 15) -> str:
     return (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat()
 
 
-def _normalize_empty_payload(payload: dict) -> dict:
-    """Collapse legacy empty placeholders before Pydantic validation.
-
-    The role-specific MCP schema deliberately admits only the empty string as a
-    compatibility value for nullable structured fields. This function runs inside
-    the tool handler, converts that sentinel to ``None``, and lets the deterministic
-    invalid-proposal path create a repair request instead of raising a hard error.
-    """
-
-    def _walk(value):
-        if isinstance(value, dict):
-            return {k: _walk(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [_walk(item) for item in value]
-        if value == "":
-            return None
-        return value
-
-    return _walk(payload)
+def _invalid_tool_result(error: str) -> dict:
+    return {"accepted": False, "error": error}
 
 
 class ControlPlaneError(RuntimeError):
@@ -192,19 +176,23 @@ class ControlPlaneService:
         (or resume of a paused task via ``route_user_message``) is safe.
         """
         member_ids = (
-            await session.execute(
-                select(AgentProfile.id)
-                .join(
-                    AgentGroupMembership,
-                    AgentGroupMembership.agent_profile_id == AgentProfile.id,
-                )
-                .where(
-                    AgentGroupMembership.group_id == task.group_id,
-                    AgentProfile.is_active.is_(True),
-                    AgentProfile.id != "user",
+            (
+                await session.execute(
+                    select(AgentProfile.id)
+                    .join(
+                        AgentGroupMembership,
+                        AgentGroupMembership.agent_profile_id == AgentProfile.id,
+                    )
+                    .where(
+                        AgentGroupMembership.group_id == task.group_id,
+                        AgentProfile.is_active.is_(True),
+                        AgentProfile.id != "user",
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
         for member_id in member_ids:
             if member_id == "coordinator":
@@ -475,8 +463,6 @@ class ControlPlaneService:
         duration_ms: int = 0,
     ) -> dict:
         """Persist one authoritative result and advance the central router."""
-        payload = _normalize_empty_payload(payload)
-        result = SessionResult.model_validate(payload)
         async with self.session_factory() as session, session.begin():
             request = await session.get(WakeRequest, wake_request_id)
             if request is None:
@@ -495,6 +481,27 @@ class ControlPlaneService:
             workflow = await session.get(TaskWorkflow, request.task_id)
             task = await session.get(Task, request.task_id)
             inbound = await session.get(A2AMessage, request.route_message_id)
+            if run is not None and run.agent_profile_id == "coordinator":
+                proposal_payload = (
+                    payload.get("routing_proposal") if isinstance(payload, dict) else None
+                )
+                if not isinstance(proposal_payload, dict):
+                    return _invalid_tool_result("coordinator_routing_proposal_object_required")
+                payload = dict(payload)
+                payload["routing_proposal"] = {
+                    **proposal_payload,
+                    "in_reply_to_message_id": request.route_message_id,
+                }
+            elif (
+                isinstance(payload, dict)
+                and "routing_proposal" in payload
+                and payload.get("routing_proposal") is not None
+            ):
+                return _invalid_tool_result("worker_routing_proposal_forbidden")
+            try:
+                result = SessionResult.model_validate(payload)
+            except ValidationError as exc:
+                return _invalid_tool_result(str(exc))
             if not all((run, binding, workflow, task, inbound)):
                 raise ControlPlaneError("control_plane_state_missing")
             assert run is not None and binding is not None
@@ -701,7 +708,6 @@ class ControlPlaneService:
             if prior_invalid == 0:
                 coordinator = await session.get(AgentProfile, "coordinator")
                 assert coordinator is not None
-                inbound_id = inbound.id
                 example_complete_task = json.dumps(
                     {
                         "state": "completed",
@@ -712,7 +718,6 @@ class ControlPlaneService:
                         ),
                         "routing_proposal": {
                             "action": "complete_task",
-                            "in_reply_to_message_id": inbound_id,
                             "reason": (
                                 "All active group members are accounted for in subsequent "
                                 "delegations; this turn has no remaining dispatch."
@@ -731,7 +736,6 @@ class ControlPlaneService:
                             "target_profile_id": "<one of the active members>",
                             "objective": "One concrete sentence: what this role should do.",
                             "forwarded_content": "The complete content the target role will see.",
-                            "in_reply_to_message_id": inbound_id,
                             "reason": "Why this target should handle the message.",
                         },
                     },
@@ -747,16 +751,15 @@ class ControlPlaneService:
                     "You MUST call submit_turn_result exactly ONCE with a routing_proposal "
                     "object. Pick the action that fits this turn:\n"
                     "  - forward to a known active member (set target_profile_id + objective "
-                    "+ forwarded_content + in_reply_to_message_id + reason)\n"
+                    "+ forwarded_content + reason)\n"
                     "  - ask_user when you genuinely need more input (set forwarded_content + "
-                    "in_reply_to_message_id + reason)\n"
+                    "reason)\n"
                     "  - complete_task when the task is done or there is no legal target to "
                     "dispatch to next (set in_reply_to_message_id + reason; forwarded_content "
                     "optional)\n"
                     "  - pause_task when the workflow should hold for external reasons\n\n"
-                    "Replace every placeholder with the correct value; the placeholder "
-                    "in_reply_to_message_id below equals the literal inbound message id of "
-                    "this wake.\n\n"
+                    "Control Plane injects all correlation metadata automatically; do not include "
+                    "message ids, request ids, run ids, session ids, or state versions.\n\n"
                     f"Example — complete_task:\n```json\n{example_complete_task}\n```\n\n"
                     f"Example — forward:\n```json\n{example_forward}\n```"
                 )

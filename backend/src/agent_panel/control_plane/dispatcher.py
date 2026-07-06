@@ -6,8 +6,10 @@ import asyncio
 import hashlib
 import json
 import logging
+from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -86,10 +88,8 @@ class Dispatcher:
         while not self._stop.is_set():
             request_id = await self.lease_next()
             if request_id is None:
-                try:
+                with suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=self.poll_interval)
-                except TimeoutError:
-                    pass
                 continue
             try:
                 await self.execute(request_id)
@@ -244,9 +244,12 @@ class Dispatcher:
     async def execute(self, request_id: str) -> None:
         request, binding, run, profile, snapshot = await self._load_execution(request_id)
         provider = self._providers.setdefault(binding.provider, get_provider(binding.provider))
-        runtime_tool = self._submission_tool(profile.id)
+        runtime_tool = self._submission_tool(profile.id, snapshot)
         binding_metadata = json.loads(binding.metadata_json or "{}")
-        prompt_version = hashlib.sha256(profile.system_prompt.encode("utf-8")).hexdigest()[:16]
+        tool_contract_version = "submit-turn-result-v3"
+        prompt_version = hashlib.sha256(
+            (profile.system_prompt + tool_contract_version).encode("utf-8")
+        ).hexdigest()[:16]
         if binding.external_session_id and binding_metadata.get("prompt_version") == prompt_version:
             session_ref = await provider.restore_session(
                 ProviderSessionRef(
@@ -335,29 +338,31 @@ class Dispatcher:
     @staticmethod
     def _protocol_repair_prompt(profile_id: str, snapshot: ContextSnapshot) -> str:
         envelope = json.loads(snapshot.content_json)
-        inbound = envelope.get("inbound_message") or {}
+        members = envelope.get("collaboration", {}).get("members", [])
+        allowed_targets = [
+            item.get("profile_id")
+            for item in members
+            if item.get("profile_id") not in {None, "", "coordinator", "user"}
+        ]
         if profile_id == "coordinator":
             forward_example = {
                 "state": "completed",
-                "summary": "Route this message to the selected active role.",
+                "summary": "Route this message to one registered active profile_id.",
                 "routing_proposal": {
                     "action": "forward",
-                    "target_profile_id": "REQUIRED_ACTIVE_PROFILE_ID",
+                    "target_profile_id": allowed_targets[0]
+                    if allowed_targets
+                    else "NO_REGISTERED_TARGET",
                     "objective": "One concrete objective for the target role.",
                     "forwarded_content": "The complete content the target role must receive.",
-                    "in_reply_to_message_id": inbound.get("message_id"),
-                    "reason": "Why this target should handle the message.",
+                    "reason": "Why this registered target should handle the message.",
                 },
             }
             complete_task_example = {
                 "state": "completed",
                 "summary": "Task concluded; no further dispatch needed this turn.",
-                "outbound_message": (
-                    "Routing concluded for this turn; awaiting the next user message."
-                ),
                 "routing_proposal": {
                     "action": "complete_task",
-                    "in_reply_to_message_id": inbound.get("message_id"),
                     "reason": "There is no legal target to dispatch to next this turn.",
                 },
             }
@@ -366,27 +371,146 @@ class Dispatcher:
                 f"Complete_task:\n{json.dumps(complete_task_example, ensure_ascii=False, indent=2)}"
             )
             return (
-                "PROTOCOL REPAIR. Your prior submit_turn_result call was rejected because "
-                "routing_proposal was missing, null, an empty string, or not a structured "
-                "object. Do not send a natural-language response and do not use empty "
-                "strings, null, XML, or a JSON-encoded string for object fields. "
-                "Call submit_turn_result exactly ONCE with one of the following JSON shapes; "
-                "replace placeholder values while preserving the exact "
-                f"in_reply_to_message_id:\n{examples_block}"
+                "PROTOCOL REPAIR. Your prior submit_turn_result call was rejected. "
+                "The Control Plane does not infer routes from natural language. "
+                "Call submit_turn_result exactly ONCE with a structured routing_proposal object. "
+                "For forward, target_profile_id must be copied verbatim from the registered "
+                f"allowed profile_id list: {allowed_targets}. "
+                "Do not use empty strings, null, internal ids, message ids, request ids, "
+                "state versions, XML, or JSON-encoded strings in object fields. The Control Plane injects all "
+                "correlation metadata automatically.\n"
+                f"{examples_block}"
+            )
+        example = {
+            "state": "completed",
+            "summary": "What was completed in this wake request.",
+            "outbound_message": "The complete business response for the logical sender.",
+        }
+        return (
+            "PROTOCOL REPAIR. Your prior submit_turn_result call was rejected. "
+            "Do not send a natural-language response and do not use empty strings, null, XML, "
+            "or a JSON-encoded string for object fields. Call submit_turn_result exactly once "
+            f"using this JSON shape:\n{json.dumps(example, ensure_ascii=False, indent=2)}"
+        )
+
+    @staticmethod
+    def _routing_schema_constraints(snapshot: ContextSnapshot | None) -> list[str]:
+        if snapshot is None:
+            return []
+        try:
+            envelope = json.loads(snapshot.content_json)
+        except json.JSONDecodeError:
+            return []
+        members = envelope.get("collaboration", {}).get("members", [])
+        allowed_targets = sorted(
+            {
+                str(member.get("profile_id"))
+                for member in members
+                if member.get("profile_id") not in {None, "", "coordinator", "user"}
+            }
+        )
+        return allowed_targets
+
+    def _submission_tool(
+        self, profile_id: str, snapshot: ContextSnapshot | None = None
+    ) -> RuntimeTool:
+        async def submit(arguments: dict, context: TurnExecutionContext) -> dict:
+            return await self.service.submit_result(
+                wake_request_id=context.wake_request_id,
+                payload=arguments,
+            )
+
+        schema = deepcopy(SUBMIT_RESULT_SCHEMA)
+        properties = schema["properties"]
+        properties.pop("final", None)
+        properties["state"]["enum"] = [
+            "completed",
+            "input_required",
+            "auth_required",
+            "failed",
+            "rejected",
+        ]
+        required = list(dict.fromkeys(schema.setdefault("required", [])))
+        schema["required"] = required
+        if profile_id == "coordinator":
+            allowed_targets = self._routing_schema_constraints(snapshot)
+            routing_def = schema["$defs"]["RoutingProposal"]
+            routing_properties = routing_def["properties"]
+            routing_def["allOf"] = [
+                {
+                    "if": {"properties": {"action": {"const": "forward"}}},
+                    "then": {"required": ["target_profile_id", "objective", "forwarded_content"]},
+                },
+                {
+                    "if": {"properties": {"action": {"const": "reply"}}},
+                    "then": {"required": ["objective", "forwarded_content"]},
+                },
+                {
+                    "if": {"properties": {"action": {"const": "ask_user"}}},
+                    "then": {"required": ["forwarded_content"]},
+                },
+            ]
+            routing_properties.pop("in_reply_to_message_id", None)
+            routing_required = routing_def.setdefault("required", [])
+            if "in_reply_to_message_id" in routing_required:
+                routing_required.remove("in_reply_to_message_id")
+            routing_properties["target_profile_id"] = {
+                "anyOf": [
+                    {"type": "string", "enum": allowed_targets},
+                    {"type": "null"},
+                ],
+                "default": None,
+                "description": (
+                    "For action=forward, this MUST be one of the exact registered "
+                    f"profile_id values for this task: {allowed_targets}. Do not use "
+                    "display names, natural-language role names, or guessed aliases."
+                ),
+            }
+            properties["routing_proposal"] = {
+                "description": (
+                    "Required. A structured RoutingProposal object. The Control Plane "
+                    "routes only from these explicit fields; it never parses summary, "
+                    "outbound_message, or natural language to infer a target.\n\n"
+                    "For action=forward, target_profile_id is schema-limited to the "
+                    "registered active task members in collaboration.members. objective "
+                    "and forwarded_content must be non-empty.\n"
+                    "For action=reply, the target is the inbound message's default requester; "
+                    "do not provide a guessed target.\\n"
+                    "For action=ask_user, forwarded_content must contain the exact question.\n"
+                    "For complete_task/pause_task, reason must explain the deterministic stop.\n\n"
+                    "Empty strings, null, bare strings, display names, and aliases are rejected."
+                ),
+                "$ref": "#/$defs/RoutingProposal",
+            }
+            if "routing_proposal" not in required:
+                required.append("routing_proposal")
+            role_description = (
+                "Coordinator: must include a fully-populated RoutingProposal object; "
+                "never null, never empty string, never a bare string."
             )
         else:
-            example = {
-                "state": "completed",
-                "summary": "What was completed in this wake request.",
-                "outbound_message": "The complete business response for the logical sender.",
+            properties["outbound_message"] = {
+                "type": "string",
+                "minLength": 1,
+                "description": "Complete business content to return through coordinator.",
             }
-            return (
-                "PROTOCOL REPAIR. Your prior submit_turn_result call was rejected. "
-                "Do not send a natural-language response and do not use empty strings, null, XML, "
-                "or a JSON-encoded string for object fields. Call submit_turn_result exactly once "
-                "using this JSON shape; replace placeholder values while preserving the exact "
-                f"in_reply_to_message_id:\n{json.dumps(example, ensure_ascii=False, indent=2)}"
-            )
+            properties["routing_proposal"] = {"type": "null", "default": None}
+            if "outbound_message" not in required:
+                required.append("outbound_message")
+            role_description = "Worker calls must include outbound_message and no routing_proposal."
+
+        return RuntimeTool(
+            name="submit_turn_result",
+            description=(
+                "Submit the only authoritative result for this wake request. "
+                "Call exactly once when this turn is complete or requires input. "
+                "state describes this wake request, not the whole task: use completed after "
+                "producing an output or routing proposal. Do not use in_progress. final is "
+                "deprecated and is derived automatically. " + role_description
+            ),
+            input_schema=schema,
+            handler=submit,
+        )
 
     async def _release_if_canceled(self, request_id: str, binding_id: str) -> bool:
         async with self.session_factory() as session, session.begin():
@@ -437,6 +561,33 @@ class Dispatcher:
             provider_session.metadata_json = metadata_json
             provider_session.last_active_at = _utcnow()
 
+    async def _load_execution(self, request_id: str):
+        async with self.session_factory() as session:
+            request = await session.get(WakeRequest, request_id)
+            if request is None or request.status != "leased":
+                raise RuntimeError("request_not_leased")
+            binding = await session.get(SessionBinding, request.target_session_binding_id)
+            run = await session.get(AgentRun, request.agent_run_id)
+            if binding is None:
+                raise RuntimeError("execution_binding_missing")
+            profile = await session.get(AgentProfile, binding.agent_profile_id)
+            snapshot = await session.get(ContextSnapshot, request.context_snapshot_id)
+            if not all((binding, run, profile, snapshot)):
+                raise RuntimeError("execution_state_missing")
+            assert run is not None and profile is not None and snapshot is not None
+            return request, binding, run, profile, snapshot
+
+    async def _mark_running(self, request_id: str, binding_id: str, run_id: str) -> None:
+        async with self.session_factory() as session, session.begin():
+            request = await session.get(WakeRequest, request_id)
+            binding = await session.get(SessionBinding, binding_id)
+            run = await session.get(AgentRun, run_id)
+            assert request is not None and binding is not None and run is not None
+            request.status = "running"
+            binding.status = "running"
+            run.state = "working"
+            run.started_at = run.started_at or _utcnow()
+
     @staticmethod
     def _remaining_seconds(deadline_at: str) -> float:
         deadline = datetime.fromisoformat(deadline_at.replace("Z", "+00:00"))
@@ -476,103 +627,6 @@ class Dispatcher:
                 duration_ms=int(terminal.get("duration_ms") or 0),
             )
         return submitted
-
-    def _submission_tool(self, profile_id: str) -> RuntimeTool:
-        async def submit(arguments: dict, context: TurnExecutionContext) -> dict:
-            return await self.service.submit_result(
-                wake_request_id=context.wake_request_id,
-                payload=arguments,
-            )
-
-        schema = deepcopy(SUBMIT_RESULT_SCHEMA)
-        properties = schema["properties"]
-        properties.pop("final", None)
-        properties["state"]["enum"] = [
-            "completed",
-            "input_required",
-            "auth_required",
-            "failed",
-            "rejected",
-        ]
-        required = schema.setdefault("required", [])
-        if profile_id == "coordinator":
-            properties["routing_proposal"] = {
-                "description": (
-                    "Required. A structured RoutingProposal object.\n\n"
-                    "Allowed action values:\n"
-                    "  - forward: target_profile_id MUST be one of the active "
-                    "group members listed in this wake's snapshot under "
-                    "collaboration.members. objective and forwarded_content "
-                    "MUST be non-empty.\n"
-                    "  - reply: forwarded_content MUST be non-empty. Routes to the "
-                    "inbound message's default requester.\n"
-                    "  - ask_user: forwarded_content MUST be non-empty.\n"
-                    "  - complete_task: forwarded_content may be empty; reason "
-                    "MUST describe what is finished.\n"
-                    "  - pause_task: reason MUST describe why the workflow should hold.\n\n"
-                    "in_reply_to_message_id MUST equal the inbound_message."
-                    "message_id of THIS wake (visible in the snapshot).\n\n"
-                    "Empty strings and null are rejected by this schema — only a "
-                    "fully-populated object satisfies it. If you cannot construct "
-                    "a valid object, use action=ask_user and surface the gap to "
-                    "the human."
-                ),
-                "$ref": "#/$defs/RoutingProposal",
-            }
-            required.append("routing_proposal")
-            role_description = (
-                "Coordinator: must include a fully-populated RoutingProposal "
-                "object — never null, never empty string, never a bare string."
-            )
-        else:
-            properties["outbound_message"] = {
-                "type": "string",
-                "minLength": 1,
-                "description": "Complete business content to return through coordinator.",
-            }
-            properties["routing_proposal"] = {"type": "null", "default": None}
-            required.append("outbound_message")
-            role_description = "Worker calls must include outbound_message and no routing_proposal."
-
-        return RuntimeTool(
-            name="submit_turn_result",
-            description=(
-                "Submit the only authoritative result for this wake request. "
-                "Call exactly once when this turn is complete or requires input. "
-                "state describes this wake request, not the whole task: use completed after "
-                "producing an output or routing proposal. Do not use in_progress. final is "
-                "deprecated and is derived automatically. " + role_description
-            ),
-            input_schema=schema,
-            handler=submit,
-        )
-
-    async def _load_execution(self, request_id: str):
-        async with self.session_factory() as session:
-            request = await session.get(WakeRequest, request_id)
-            if request is None or request.status != "leased":
-                raise RuntimeError("request_not_leased")
-            binding = await session.get(SessionBinding, request.target_session_binding_id)
-            run = await session.get(AgentRun, request.agent_run_id)
-            if binding is None:
-                raise RuntimeError("execution_binding_missing")
-            profile = await session.get(AgentProfile, binding.agent_profile_id)
-            snapshot = await session.get(ContextSnapshot, request.context_snapshot_id)
-            if not all((binding, run, profile, snapshot)):
-                raise RuntimeError("execution_state_missing")
-            assert run is not None and profile is not None and snapshot is not None
-            return request, binding, run, profile, snapshot
-
-    async def _mark_running(self, request_id: str, binding_id: str, run_id: str) -> None:
-        async with self.session_factory() as session, session.begin():
-            request = await session.get(WakeRequest, request_id)
-            binding = await session.get(SessionBinding, binding_id)
-            run = await session.get(AgentRun, run_id)
-            assert request is not None and binding is not None and run is not None
-            request.status = "running"
-            binding.status = "running"
-            run.state = "working"
-            run.started_at = run.started_at or _utcnow()
 
     async def _update_telemetry(
         self, request_id: str, *, raw_text: str, cost_usd: float, duration_ms: int
@@ -777,12 +831,10 @@ class Dispatcher:
             "and may optionally provide a non-authoritative routing_hint. Every "
             "result goes back through the Coordinator.\n"
             "- The Coordinator returns exactly one routing_proposal — a structured "
-            "object, not null and not an empty string. The currently-active group "
-            "members eligible for action=forward are listed in EVERY wake envelope "
-            "under `collaboration.members`; copy a profile_id verbatim from there "
-            "into target_profile_id. The current inbound message id is at "
-            "`inbound_message.message_id`; copy it verbatim into "
-            "`routing_proposal.in_reply_to_message_id`.\n"
+            "object, not null and not an empty string. For action=forward, copy one "
+            "profile_id verbatim from the deterministic routing_options.forward_targets "
+            "list. Do not include message ids, request ids, run ids, session ids, "
+            "leases, or state versions; the Control Plane injects those fields.\n"
             "- No role ever wakes another session, calls query(), or otherwise "
             "bypasses the Control Plane. Before ending every wake request, call "
             "`submit_turn_result` exactly once."
@@ -791,26 +843,55 @@ class Dispatcher:
     @staticmethod
     def _build_prompt(request: WakeRequest, run: AgentRun, snapshot: ContextSnapshot) -> str:
         envelope = json.loads(snapshot.content_json)
-        envelope.update(
-            {
-                "request_id": request.id,
-                "agent_run_id": run.id,
-                "profile_id": run.agent_profile_id,
-                "response_contract": {
-                    "tool": "submit_turn_result",
-                    "schema": "agent-panel.session-result",
-                    "role_contract": (
-                        "coordinator_routing_proposal"
-                        if run.agent_profile_id == "coordinator"
-                        else "worker_outbound_message"
-                    ),
-                    "version": "2.0",
-                },
+        task = envelope.get("task") or {}
+        inbound = envelope.get("inbound_message") or {}
+        collaboration = envelope.get("collaboration") or {}
+        is_coordinator = run.agent_profile_id == "coordinator"
+
+        visible: dict[str, Any] = {
+            "task": {
+                "title": task.get("title"),
+                **({"description": task.get("description")} if task.get("description") else {}),
+            },
+            "objective": envelope.get("objective"),
+            "message": {
+                "kind": inbound.get("kind"),
+                "from": inbound.get("logical_from_id"),
+                "to": inbound.get("logical_to_id"),
+                "content": inbound.get("content"),
+            },
+            "response": {
+                "tool": "submit_turn_result",
+                "contract": (
+                    "Submit one routing_proposal. The Control Plane injects correlation metadata."
+                    if is_coordinator
+                    else "Submit one outbound_message. Do not route directly."
+                ),
+            },
+        }
+        if is_coordinator:
+            visible["routing_options"] = {
+                "forward_targets": [
+                    {
+                        "profile_id": member.get("profile_id"),
+                        "display_name": member.get("display_name"),
+                        "role": member.get("role"),
+                        "role_in_group": member.get("role_in_group"),
+                        "capabilities": member.get("capabilities", []),
+                        "brief": member.get("collaboration_brief", ""),
+                    }
+                    for member in collaboration.get("members", [])
+                    if member.get("profile_id") not in {None, "", "coordinator", "user"}
+                ],
+                "reply": "Use action=reply to return content to the current message's requester.",
+                "ask_user": "Use action=ask_user only when a human decision is required.",
             }
-        )
         return (
             "# WakeRequest\n\n"
-            f"```json\n{json.dumps(envelope, ensure_ascii=False, indent=2)}\n```\n\n"
+            "You will see only business content and deterministic routing options. "
+            "Internal ids, message ids, request ids, session ids, state versions, and leases "
+            "are intentionally hidden and injected by the Control Plane.\n\n"
+            f"```json\n{json.dumps(visible, ensure_ascii=False, indent=2)}\n```\n\n"
             "Complete only the stated objective. Use ordinary Claude Code tools as needed. "
             "Finish by calling `submit_turn_result`; a natural-language answer alone is invalid."
         )

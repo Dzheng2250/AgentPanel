@@ -123,9 +123,11 @@ async def test_bootstrap_eagerly_registers_bindings_for_active_group_members(
 
     async with session_factory() as session:
         bindings = (
-            (await session.execute(
-                select(SessionBinding).where(SessionBinding.task_id == "task-1")
-            ))
+            (
+                await session.execute(
+                    select(SessionBinding).where(SessionBinding.task_id == "task-1")
+                )
+            )
             .scalars()
             .all()
         )
@@ -142,9 +144,7 @@ async def test_bootstrap_eagerly_registers_bindings_for_active_group_members(
             # Coordinator binding may have an active Claude session if
             # dispatcher has run; the eager seed only asserts the others.
             continue
-        assert b.status == "sleeping", (
-            f"{profile_id}: expected status='sleeping', got {b.status!r}"
-        )
+        assert b.status == "sleeping", f"{profile_id}: expected status='sleeping', got {b.status!r}"
         assert b.external_session_id is None, (
             f"{profile_id}: expected no Claude session yet, got sid={b.external_session_id!r}"
         )
@@ -167,9 +167,11 @@ async def test_bootstrap_member_bindings_are_idempotent(session_factory) -> None
 
     async with session_factory() as session:
         bindings = (
-            (await session.execute(
-                select(SessionBinding).where(SessionBinding.task_id == "task-1")
-            ))
+            (
+                await session.execute(
+                    select(SessionBinding).where(SessionBinding.task_id == "task-1")
+                )
+            )
             .scalars()
             .all()
         )
@@ -224,7 +226,7 @@ async def test_coordinator_proposal_is_idempotent_and_creates_delegation(session
             "target_profile_id": "writer",
             "objective": "Implement the task",
             "forwarded_content": "Write the requested dialogue",
-            "in_reply_to_message_id": inbound_id,
+            "in_reply_to_message_id": "agent-supplied-wrong-id",
             "reason": "Writer is the correct role",
         },
     }
@@ -243,7 +245,9 @@ async def test_coordinator_proposal_is_idempotent_and_creates_delegation(session
     assert len(outputs) == 1
     assert len(requests) == 2
     assert requests[1].status == "pending"
-    assert json.loads(outputs[0].envelope_json)["summary"] == "Coordination complete"
+    output_envelope = json.loads(outputs[0].envelope_json or "{}")
+    assert output_envelope["summary"] == "Coordination complete"
+    assert output_envelope["routing_proposal"]["in_reply_to_message_id"] == inbound_id
 
 
 @pytest.mark.asyncio
@@ -253,7 +257,6 @@ async def test_worker_result_never_directly_dispatches_routing_hint(session_fact
     async with session_factory() as session, session.begin():
         request = await session.get(WakeRequest, coordinator_request)
         request.status = "running"
-        inbound_id = request.route_message_id
     await service.submit_result(
         wake_request_id=coordinator_request,
         payload={
@@ -265,7 +268,7 @@ async def test_worker_result_never_directly_dispatches_routing_hint(session_fact
                 "target_profile_id": "writer",
                 "objective": "Write",
                 "forwarded_content": "Write a line",
-                "in_reply_to_message_id": inbound_id,
+                "in_reply_to_message_id": "agent-supplied-wrong-id",
                 "reason": "matching role",
             },
         },
@@ -468,7 +471,6 @@ async def test_worker_context_contains_only_current_request(session_factory) -> 
     async with session_factory() as session, session.begin():
         request = await session.get(WakeRequest, coordinator_request_id)
         request.status = "running"
-        inbound_id = request.route_message_id
     await service.submit_result(
         wake_request_id=coordinator_request_id,
         payload={
@@ -479,7 +481,7 @@ async def test_worker_context_contains_only_current_request(session_factory) -> 
                 "target_profile_id": "writer",
                 "objective": "Write one response",
                 "forwarded_content": "Only this request is relevant",
-                "in_reply_to_message_id": inbound_id,
+                "in_reply_to_message_id": "agent-supplied-wrong-id",
                 "reason": "Writer owns it",
             },
         },

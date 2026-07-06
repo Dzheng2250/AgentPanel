@@ -20,7 +20,7 @@ from agent_panel.control_plane.dispatcher import Dispatcher
 from agent_panel.control_plane.service import ControlPlaneService
 from agent_panel.db.control_plane_models import (
     A2AMessage,
-    DispatchDecision,
+    SessionOutput,
     TaskWorkflow,
     WakeRequest,
     WorkflowEvent,
@@ -262,7 +262,7 @@ async def test_coordinator_snapshot_history_trimmed_to_ten(session_factory) -> N
 
 
 @pytest.mark.asyncio
-async def test_submit_result_tolerates_empty_routing_proposal_string(
+async def test_submit_result_rejects_empty_routing_proposal_string(
     session_factory,
 ) -> None:
     """The MCP boundary admits the empty legacy sentinel so the handler can
@@ -290,43 +290,27 @@ async def test_submit_result_tolerates_empty_routing_proposal_string(
         "routing_proposal": "",  # ← the bug from the screenshot
     }
 
-    # Prior to the fix this raised
-    #   `pydantic_core._pydantic_core.ValidationError: '' is not of type 'object'`
     result = await service.submit_result(
         wake_request_id=initial_request_id,
         payload=payload,
     )
-    assert result["accepted"] is True
+    assert result == {
+        "accepted": False,
+        "error": "coordinator_routing_proposal_object_required",
+    }
 
-    # After normalization the empty proposal is treated as missing → the
-    # coordinator wakes again with an ``invalid_coordinator_proposal``
-    # reason so it can produce a real proposal.
     async with session_factory() as session:
-        decisions = (
-            (
-                await session.execute(
-                    select(DispatchDecision)
-                    .where(DispatchDecision.task_id == "task-1")
-                    .order_by(DispatchDecision.created_at)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        reasons = [d.reason_code for d in decisions]
+        outputs = (await session.execute(select(SessionOutput))).scalars().all()
         wake_requests = (
             (await session.execute(select(WakeRequest).where(WakeRequest.task_id == "task-1")))
             .scalars()
             .all()
         )
-    # The original bootstrap created the first coordinator wake. The
-    # failed submit should have queued a repair wake.
-    assert "invalid_coordinator_proposal" in reasons, (
-        f"expected repair wake, got reasons={reasons!r}"
-    )
-    assert len(wake_requests) >= 2, (
-        f"expected original + repair wake requests, got {len(wake_requests)}"
-    )
+        request = await session.get(WakeRequest, initial_request_id)
+
+    assert outputs == []
+    assert len(wake_requests) == 1
+    assert request is not None and request.status == "running"
 
 
 @pytest.mark.asyncio
@@ -343,8 +327,27 @@ async def test_coordinator_tool_schema_rejects_null_and_empty_payload_at_mcp_lay
     """
     from jsonschema import Draft202012Validator
 
+    from agent_panel.db.control_plane_models import ContextSnapshot
+
     dispatcher = Dispatcher(session_factory, ControlPlaneService(session_factory))
-    schema = dispatcher._submission_tool("coordinator").input_schema
+    snapshot = ContextSnapshot(
+        task_id="task-1",
+        agent_run_id="run-1",
+        state_version=1,
+        content_json=json.dumps(
+            {
+                "inbound_message": {"message_id": "inbound-1"},
+                "collaboration": {
+                    "members": [
+                        {"profile_id": "coordinator"},
+                        {"profile_id": "writer"},
+                        {"profile_id": "reviewer"},
+                    ]
+                },
+            }
+        ),
+    )
+    schema = dispatcher._submission_tool("coordinator", snapshot).input_schema
     coordinator_rp = schema["properties"]["routing_proposal"]
 
     # v1.4.5-a2a: routing_proposal is a strict $ref to RoutingProposal.
@@ -356,13 +359,12 @@ async def test_coordinator_tool_schema_rejects_null_and_empty_payload_at_mcp_lay
 
     object_payload = {
         "state": "completed",
-        "summary": "Route to new_dou",
+        "summary": "Route to writer",
         "routing_proposal": {
             "action": "forward",
-            "target_profile_id": "new_dou",
+            "target_profile_id": "writer",
             "objective": "Lead the routine",
             "forwarded_content": "The opener",
-            "in_reply_to_message_id": "inbound-1",
             "reason": "Lead opener",
         },
     }
@@ -377,8 +379,21 @@ async def test_coordinator_tool_schema_rejects_null_and_empty_payload_at_mcp_lay
         "routing_proposal": "",
     }
 
+    missing_control_fields_payload = {
+        "state": "completed",
+        "summary": "Route to writer",
+        "routing_proposal": {
+            "action": "forward",
+            "target_profile_id": "writer",
+            "reason": "Lead opener",
+        },
+    }
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema).validate(object_payload)
+    target_schema = schema["$defs"]["RoutingProposal"]["properties"]["target_profile_id"]
+    assert target_schema["anyOf"][0]["enum"] == ["reviewer", "writer"]
+    routing_properties = schema["$defs"]["RoutingProposal"]["properties"]
+    assert "in_reply_to_message_id" not in routing_properties
 
     null_errors = list(Draft202012Validator(schema).iter_errors(null_payload))
     assert null_errors, (
@@ -386,9 +401,12 @@ async def test_coordinator_tool_schema_rejects_null_and_empty_payload_at_mcp_lay
     )
 
     empty_errors = list(Draft202012Validator(schema).iter_errors(empty_string_payload))
-    assert empty_errors, (
-        "expected schema to reject routing_proposal='' but it accepted the payload"
+    assert empty_errors, "expected schema to reject routing_proposal='' but it accepted the payload"
+
+    missing_field_errors = list(
+        Draft202012Validator(schema).iter_errors(missing_control_fields_payload)
     )
+    assert missing_field_errors, "expected schema to reject forward without control fields"
 
 
 @pytest.mark.asyncio
@@ -409,10 +427,8 @@ async def test_coordinator_tool_schema_description_points_at_collaboration_membe
         "Coordinator must be told to read collaboration.members from the wake "
         "snapshot for the live eligible forward targets"
     )
-    assert "inbound_message.message_id" in description, (
-        "Coordinator must be told where to find the inbound message id it must "
-        "echo into routing_proposal.in_reply_to_message_id"
-    )
+    assert "inbound_message.message_id" not in description
+    assert "in_reply_to_message_id" not in description
     assert '""' not in description and "empty strings" in description.lower(), (
         "description must explicitly call out empty-string rejection"
     )
@@ -433,7 +449,8 @@ async def test_protocol_repair_prompt_contains_exact_object_shape(session_factor
     assert '"routing_proposal": {' in prompt
     assert '"objective":' in prompt
     assert '"forwarded_content":' in prompt
-    assert '"in_reply_to_message_id": "message-exact"' in prompt
+    assert "in_reply_to_message_id" not in prompt
+    assert "message-exact" not in prompt
     assert "do not use empty strings" in prompt.lower()
     # v1.4.x: complete_task is the documented escape hatch when no legal
     # target exists. The repair prompt must show it so a stuck coordinator
@@ -444,30 +461,98 @@ async def test_protocol_repair_prompt_contains_exact_object_shape(session_factor
 
 
 @pytest.mark.asyncio
-async def test_coordinator_proposal_repair_objective_contains_examples(
+async def test_build_prompt_hides_internal_control_metadata(session_factory) -> None:
+    from agent_panel.db.control_plane_models import AgentRun, ContextSnapshot, WakeRequest
+
+    snapshot = ContextSnapshot(
+        task_id="task-secret",
+        agent_run_id="run-secret",
+        state_version=42,
+        content_json=json.dumps(
+            {
+                "contract_version": "2.1",
+                "task": {"id": "task-secret", "title": "相声", "description": "写一段"},
+                "objective": "Route the current request.",
+                "inbound_message": {
+                    "message_id": "message-secret",
+                    "conversation_id": "conversation-secret",
+                    "kind": "delegation",
+                    "logical_from_id": "new_dou",
+                    "logical_to_id": "coordinator",
+                    "return_to_profile_id": "new_dou",
+                    "in_reply_to_id": "previous-secret",
+                    "content": "请让捧哏接一句。",
+                },
+                "workflow": {"status": "active", "phase": "routing", "state_version": 42},
+                "collaboration": {
+                    "members": [
+                        {"profile_id": "coordinator"},
+                        {
+                            "profile_id": "new_peng",
+                            "display_name": "孙越",
+                            "role": "custom",
+                            "role_in_group": "performer",
+                            "capabilities": ["funny"],
+                            "collaboration_brief": "捧哏",
+                        },
+                    ]
+                },
+            }
+        ),
+    )
+    request = WakeRequest(
+        id="wake-secret",
+        agent_run_id="run-secret",
+        task_id="task-secret",
+        target_session_binding_id="binding-secret",
+        dispatch_decision_id="decision-secret",
+        context_snapshot_id="snapshot-secret",
+        route_message_id="message-secret",
+        dedupe_key="dedupe-secret",
+        deadline_at="2099-01-01T00:00:00+00:00",
+    )
+    run = AgentRun(
+        id="run-secret",
+        task_id="task-secret",
+        agent_profile_id="coordinator",
+        objective="Route the current request.",
+    )
+
+    prompt = Dispatcher._build_prompt(request, run, snapshot)
+
+    assert "请让捧哏接一句" in prompt
+    assert "new_peng" in prompt
+    for hidden in [
+        "message-secret",
+        "conversation-secret",
+        "previous-secret",
+        "wake-secret",
+        "run-secret",
+        "binding-secret",
+        "decision-secret",
+        "state_version",
+        "request_id",
+        "agent_run_id",
+        "in_reply_to_id",
+    ]:
+        assert hidden not in prompt
+
+
+@pytest.mark.asyncio
+async def test_bad_coordinator_proposal_is_rejected_without_state_advance(
     session_factory,
 ) -> None:
-    """The Path-A repair wake objective (created in service.py when prior_invalid==0)
-    must include both forward and complete_task JSON templates so the coordinator
-    has a concrete shape to copy. Without this, coordinator on a same-session
-    repair wake keeps submitting null/"" because the original objective was
-    just "repair" with no example.
+    """Bad coordinator tool payloads fail at the tool boundary.
 
-    We drive the actual code path via submit_result with null proposal.
+    Dispatcher owns the one-shot repair prompt when a tool call is rejected.
+    ControlPlaneService must not persist SessionOutput, create a second
+    WakeRequest, or infer a route from summary/outbound_message.
     """
-    from sqlalchemy import select
-
-    from agent_panel.db.control_plane_models import (
-        A2AMessage,
-        ContextSnapshot,
-        SessionBinding,
-        WakeRequest,
-    )
+    from agent_panel.db.control_plane_models import SessionBinding
 
     service = ControlPlaneService(session_factory)
     initial_request_id = await service.bootstrap_task("task-1")
 
-    # Lease the request so submit_result can consume it.
     async with session_factory() as session, session.begin():
         request = await session.get(WakeRequest, initial_request_id)
         assert request is not None
@@ -477,56 +562,26 @@ async def test_coordinator_proposal_repair_objective_contains_examples(
         binding.status = "running"
         binding.current_request_id = request.id
 
-    # Coordinator returns null proposal — triggers invalid path → repair wake.
-    payload = {
-        "state": "completed",
-        "summary": "Routing concluded for this turn.",
-        "outbound_message": "Outbound summary text.",
-        "routing_proposal": "",
-    }
     result = await service.submit_result(
         wake_request_id=initial_request_id,
-        payload=payload,
+        payload={
+            "state": "completed",
+            "summary": "Routing concluded for this turn.",
+            "outbound_message": "Outbound summary text.",
+            "routing_proposal": "",
+        },
     )
-    assert result["accepted"] is True
+    assert result["accepted"] is False
+    assert result["error"] == "coordinator_routing_proposal_object_required"
 
-    # Read the repair wake's snapshot objective and verify it carries JSON templates.
     async with session_factory() as session:
-        repair_wake = (
-            (
-                await session.execute(
-                    select(WakeRequest).where(
-                        WakeRequest.task_id == "task-1",
-                        WakeRequest.id != initial_request_id,
-                    )
-                )
-            )
-            .scalars()
-            .first()
-        )
-        assert repair_wake is not None
-        snapshot = await session.get(ContextSnapshot, repair_wake.context_snapshot_id)
-        assert snapshot is not None
-        content = json.loads(snapshot.content_json)
-        objective = content.get("objective", "")
-        # A2AMessage id used for in_reply_to_message_id in the example.
-        a2a = await session.get(A2AMessage, repair_wake.route_message_id)
-        assert a2a is not None
+        requests = (await session.execute(select(WakeRequest))).scalars().all()
+        outputs = (await session.execute(select(SessionOutput))).scalars().all()
+        request = await session.get(WakeRequest, initial_request_id)
 
-    assert "PROTOCOL REPAIR" in objective, (
-        "repair wake objective should declare its purpose explicitly"
-    )
-    assert "routing_proposal field was missing" in objective
-    assert '"action": "complete_task"' in objective, (
-        "complete_task escape hatch must be present in the repair example"
-    )
-    assert '"action": "forward"' in objective, (
-        "forward example must still be present for tasks with a legal target"
-    )
-    assert a2a.id in objective, (
-        "in_reply_to_message_id in the example must equal the actual inbound "
-        "message id (placeholder text is what got the old prompt stuck)"
-    )
+    assert len(requests) == 1
+    assert outputs == []
+    assert request is not None and request.status == "running"
 
 
 @pytest.mark.asyncio

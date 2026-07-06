@@ -805,3 +805,165 @@ and legacy workflow endpoints return 410 Gone.
 ```
 
 如果要求严格的一次提交，该 message 能覆盖当前变更。更理想的历史应拆成 `feat(a2a)`、`refactor(provider)`、`fix(ui)`、`docs(a2a)` 四个提交，但当前文件交叉较多，拆分前必须逐组运行测试，不能仅按目录机械切分。
+
+## 14. v1.4.6-a2a —— Control Plane 确定性路由加固
+
+### 14.1 本次修复的原因
+
+`f41ed09b2df5a04a4d7ca18852d82a7028cec595` 之后的一些修改违背了 Agent Panel 的核心设计：Control Plane 开始把模型输出的自然语言当成路由控制数据使用。具体问题包括：
+
+- 用正则或文本启发式解析 `summary` / `outbound_message` 来猜测目标角色；
+- 从自然语言里自动补齐缺失的 `routing_proposal` 字段；
+- 把 `in_reply_to_message_id` 这类内部关联字段暴露给 LLM；
+- 要求 LLM 复制隐藏 ID，导致一次复制错误就卡死链路；
+- 空字符串、错误类型或缺字段的路由 payload 仍可能推进 workflow；
+- 路由目标为空时没有确定性失败出口，而是进入异常循环。
+
+这是不允许的。Control Plane 是确定性状态机，不是自然语言理解兜底层。不能用可信结构化字段表达的路由，就必须被拒绝、进入一次修复、暂停或交给用户处理，绝不能从 prose 里猜。
+
+### 14.2 后续 Agent 修改必须遵守的硬约束
+
+以下规则是强约束，后续 Claude/Codex/OpenCode 修改都必须遵守：
+
+1. 不得解析自然语言来做调度决策。
+   - 禁止：用 regex、字符串包含、分词、display name 匹配、Markdown 文本解析等方式选择目标角色。
+   - 允许：只验证显式结构化字段，并且字段值必须来自当前任务已注册的成员和当前 workflow 状态。
+
+2. 不得让 LLM 生成内部元数据。
+   - 隐藏字段包括 message id、request id、run id、session id、state version、lease、`in_reply_to_message_id` 和持久化关联键。
+   - 这些字段只能由服务端根据当前 `WakeRequest`、`AgentRun`、`SessionBinding` 和 `A2AMessage` 生成或注入。
+
+3. LLM 只能从确定性可见选项中选择。
+   - Coordinator 的可转发目标必须来自当前任务注册的活跃成员目录。
+   - 工具 schema 应把 `target_profile_id` 限制为当前 wake 允许的 profile_id 枚举。
+   - 如果没有合法目标，正确行为是 `ask_user`、`pause_task` 或校验失败，不是猜测。
+
+4. Worker 与 Coordinator 的提交契约必须分离。
+   - 普通 Worker 只提交业务结果 `outbound_message`，不能提交 `routing_proposal`。
+   - Coordinator 只能提交一个结构化 `routing_proposal`，不能直接调用或唤醒 Session。
+
+5. 非法工具输入不得推进状态。
+   - 错误 Coordinator proposal、缺失 proposal、错误 payload 类型、Worker 越权提交 proposal，都必须返回 `accepted=false` 或工具 schema 校验错误。
+   - 这些输入不得创建 `SessionOutput`，不得创建新的 `WakeRequest`，不得像有效进展一样递增 workflow。
+
+6. Control Plane 必须保持可解释、可回放。
+   - 决策只基于持久化状态和结构化事件 payload。
+   - 相同状态 + 相同事件必须产生相同决策。
+   - 如果未来要增加 fallback 路径，必须是有表驱动测试和文档说明的确定性状态迁移，不能是模型行为补丁。
+
+### 14.3 LLM 可见信息边界
+
+发给角色的 prompt 必须是裁剪后的业务信封，不能是数据库或 Control Plane 原始 dump。
+
+普通 Worker 可见：
+
+- task 标题和可选 task 描述；
+- 当前唯一 objective；
+- 逻辑发送者 / 接收者标签；
+- 入站业务内容；
+- 结果提交契约说明。
+
+Coordinator 可见：
+
+- 当前业务消息；
+- 逻辑发送者 / 接收者标签；
+- 默认回复语义；
+- 确定性的 `routing_options.forward_targets` 成员目录，其中包含精确 `profile_id` 和人类可读的角色说明；
+- 结果提交契约说明。
+
+任何 LLM 都不可见：
+
+- `WakeRequest.id`；
+- `AgentRun.id`；
+- `SessionBinding.id`；
+- 需要复制的 `A2AMessage.id`；
+- `conversation_id`；
+- `in_reply_to_id` / `in_reply_to_message_id`；
+- workflow `state_version`；
+- Provider session id；
+- lease、retry 等内部调度字段。
+
+如果 LLM 需要指代某个人或角色，只能使用可见业务标签，或者从 `routing_options.forward_targets` 中选择允许的 `profile_id`。绝不能要求 LLM 保留隐藏关联元数据。
+
+### 14.4 本次修复后的实现状态
+
+本次修复做了以下具体改动：
+
+- `SessionResult` 不再从 `summary` 或 `outbound_message` 自动恢复 Coordinator 缺失字段。
+- `submit_result()` 会在校验前，基于当前 `WakeRequest.route_message_id` 服务端注入 `routing_proposal.in_reply_to_message_id`。
+- Coordinator payload 必须包含结构化 `routing_proposal` 对象；Worker payload 不允许包含该字段。
+- 非法 payload 返回 `accepted=false`，不会静默创建 output 或 dispatch。
+- Coordinator MCP tool schema 不再向模型暴露 `in_reply_to_message_id`。
+- Coordinator MCP tool schema 会把 `target_profile_id` 限制为当前 context snapshot 中的活跃任务成员。
+- Prompt Builder 不再 dump 原始 `ContextSnapshot`，而是渲染裁剪后的业务信封。
+- Coordinator 角色模板明确说明内部关联元数据由 Control Plane 注入，模型不要复制。
+- 协议修复 prompt 不再教模型填写 message id 或其他隐藏字段。
+
+### 14.5 必须保留的回归测试
+
+任何后续改动只要碰到 Control Plane 路由、提交工具、prompt envelope 或 Coordinator 模板，都必须保留以下行为测试：
+
+- Coordinator schema 拒绝缺失或格式错误的 `routing_proposal`；
+- Coordinator schema 不暴露 `in_reply_to_message_id`；
+- `target_profile_id` 被 enum 限制为当前活跃任务成员；
+- 服务端会覆盖 agent 自报的 `in_reply_to_message_id`，使用权威 route message id；
+- 错误 Coordinator payload 不创建 `SessionOutput` 或下游 `WakeRequest`；
+- Worker 提交 `routing_proposal` 会被拒绝；
+- prompt 渲染隐藏 request/run/session/message id 和 state version；
+- 决策路径不会读取自由文本来选择路由目标。
+
+本次修复的最近验证命令：
+
+```powershell
+cd backend
+.venv\Scripts\ruff.exe check src/agent_panel/control_plane/domain.py src/agent_panel/control_plane/service.py src/agent_panel/control_plane/dispatcher.py tests/test_control_plane_domain.py tests/test_control_plane_fixes.py tests/test_control_plane_service.py
+.venv\Scripts\mypy.exe src/agent_panel/control_plane
+$env:TEMP='D:\tmp\editboard-pytest'; $env:TMP='D:\tmp\editboard-pytest'; .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+```
+
+验证结果：Ruff 通过，mypy 通过，`48 passed`。现存 `datetime.utcnow()` 弃用警告与本次修复无关。
+
+### 14.6 后续 Claude/Codex 修改的审查清单
+
+后续 review agent 生成的 diff 时，重点检查以下红线：
+
+- 新增 `re`、regex、`split`、`contains` 或文本搜索逻辑来选择路由目标；
+- 读取 `summary`、`outbound_message` 或 `reason` 来填充 `target_profile_id`、`objective`、`forwarded_content`；
+- prompt 或工具 schema 要求模型复制 ID、state version、request id、run id、session id；
+- fallback 把非法结构化数据转换成可接受的 dispatch 数据；
+- 普通 Worker 直接唤醒或派发到另一个 Worker；
+- Coordinator 的模型可见 schema 接受 `routing_proposal: ""`、`null` 或任意字符串；
+- 把 `agent_sessions` 当作路由权威，而不是 `session_bindings`；
+- 绕过 Coordinator 做语义路由。
+
+如果出现以上任一情况，除非同时有明确设计文档更新和针对性回归测试证明它仍然是确定性流程，否则应直接拒绝该补丁。
+
+## 15. v1.4.6 确定性路由修复的 Git message
+
+```text
+fix(a2a): 隐藏 LLM 不应生成的路由元数据
+
+- 移除从 summary/outbound_message 等自然语言内容中恢复路由字段的逻辑
+- 由服务端基于当前 WakeRequest 注入 in_reply_to_message_id
+- 将 Coordinator 的 target_profile_id 限制为当前任务已注册的活跃成员
+- 拒绝格式错误的 Coordinator/Worker 工具提交，避免错误推进状态
+- 渲染精简后的 Wake Prompt，隐藏 request/run/session/message 等内部元数据
+- 更新 Coordinator Prompt 契约和回归测试，保证路由决策保持确定性
+```
+
+如果这次提交包含前面 P0/P1 修复和本次确定性路由修复，可以使用更完整的 message：
+
+```text
+fix(a2a): 修复控制面路由、会话账本与任务恢复问题
+
+- 修复 agent_sessions 账本不同步问题，确保 session_bindings 与旧会话表保持一致
+- 修复任务终止或 done 后无法继续的问题，用户新消息可重新激活 workflow 并唤醒 Coordinator
+- 收紧 Worker/Coordinator 的上下文注入，避免给普通角色塞入无关历史和控制面内部信息
+- 修复 submit_turn_result 工具 schema 与字段约束问题，降低模型错误调用概率
+- 移除从 summary/outbound_message 等自然语言内容中推断路由目标的逻辑
+- 由服务端基于当前 WakeRequest 注入 in_reply_to_message_id，禁止 LLM 生成内部关联字段
+- 将 Coordinator 的 target_profile_id 限制为当前任务已注册的活跃成员
+- 拒绝格式错误、空 routing_proposal 或 Worker 越权提交，避免错误推进状态和循环卡死
+- 渲染精简后的 Wake Prompt，隐藏 request/run/session/message/state_version 等内部元数据
+- 更新 Coordinator Prompt、控制面交接文档和回归测试，明确确定性路由边界
+```

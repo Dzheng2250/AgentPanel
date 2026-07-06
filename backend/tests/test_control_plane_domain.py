@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from agent_panel.control_plane.domain import DecisionState, SessionResult, decide_next
 
 
@@ -139,24 +141,22 @@ def test_coordinator_complete_task_requires_quiescent_task() -> None:
     assert decision.reason_code == "task_not_quiescent"
 
 
-def test_coordinator_forward_recovers_missing_content_fields() -> None:
-    result = SessionResult.model_validate(
-        {
-            "state": "completed",
-            "summary": "Routing to new_dou as lead comedian.",
-            "outbound_message": "The crosstalk performance has restarted.",
-            "routing_proposal": {
-                "action": "forward",
-                "target_profile_id": "new_dou",
-                "in_reply_to_message_id": "message-1",
-                "reason": "The lead comedian opens the dialogue.",
-            },
-        }
-    )
+def test_coordinator_forward_rejects_missing_control_fields() -> None:
+    with pytest.raises(ValueError, match="forward requires objective and forwarded_content"):
+        SessionResult.model_validate(
+            {
+                "state": "completed",
+                "summary": "Routing to new_dou as lead comedian.",
+                "outbound_message": "The crosstalk performance has restarted.",
+                "routing_proposal": {
+                    "action": "forward",
+                    "target_profile_id": "new_dou",
+                    "in_reply_to_message_id": "message-1",
+                    "reason": "The lead comedian opens the dialogue.",
+                },
+            }
+        )
 
-    assert result.routing_proposal is not None
-    assert result.routing_proposal.objective == "Routing to new_dou as lead comedian."
-    assert result.routing_proposal.forwarded_content == "The crosstalk performance has restarted."
 
 # ---------------------------------------------------------------------------
 # v1.4.4-a2a: Control Plane is strictly deterministic over structured fields.
@@ -179,9 +179,7 @@ def test_coordinator_null_proposal_always_invalid_path() -> None:
             "state": "completed",
             "final": True,
             "summary": "Forward opener to dougen",
-            "outbound_message": (
-                "Forwarding the opener to dougen to lead the routine."
-            ),
+            "outbound_message": ("Forwarding the opener to dougen to lead the routine."),
             "routing_proposal": None,
         }
     )
