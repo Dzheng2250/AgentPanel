@@ -20,6 +20,8 @@ from agent_panel.control_plane.dispatcher import Dispatcher
 from agent_panel.control_plane.service import ControlPlaneService
 from agent_panel.db.control_plane_models import (
     A2AMessage,
+    AgentRun,
+    SessionBinding,
     SessionOutput,
     TaskWorkflow,
     WakeRequest,
@@ -548,8 +550,6 @@ async def test_bad_coordinator_proposal_is_rejected_without_state_advance(
     ControlPlaneService must not persist SessionOutput, create a second
     WakeRequest, or infer a route from summary/outbound_message.
     """
-    from agent_panel.db.control_plane_models import SessionBinding
-
     service = ControlPlaneService(session_factory)
     initial_request_id = await service.bootstrap_task("task-1")
 
@@ -588,8 +588,6 @@ async def test_bad_coordinator_proposal_is_rejected_without_state_advance(
 async def test_protocol_exhaustion_retires_poisoned_provider_session(
     session_factory,
 ) -> None:
-    from agent_panel.db.control_plane_models import SessionBinding
-
     service = ControlPlaneService(session_factory)
     request_id = await service.bootstrap_task("task-1")
     async with session_factory() as session, session.begin():
@@ -637,8 +635,6 @@ async def test_protocol_exhaustion_retires_poisoned_provider_session(
 async def test_user_message_recovers_pre_fix_protocol_invalid_session(
     session_factory,
 ) -> None:
-    from agent_panel.db.control_plane_models import SessionBinding
-
     service = ControlPlaneService(session_factory)
     request_id = await service.bootstrap_task("task-1")
     async with session_factory() as session, session.begin():
@@ -682,3 +678,90 @@ async def test_user_message_recovers_pre_fix_protocol_invalid_session(
     assert binding.status == "sleeping"
     assert provider_session.is_active is False
     assert new_request.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_protocol_invalid_replay_uses_failed_route_message_instead_of_new_user_request(
+    session_factory,
+) -> None:
+    service = ControlPlaneService(session_factory)
+    initial_request_id = await service.bootstrap_task("task-1")
+
+    async with session_factory() as session, session.begin():
+        task = await session.get(Task, "task-1")
+        workflow = await session.get(TaskWorkflow, "task-1")
+        initial_request = await session.get(WakeRequest, initial_request_id)
+        assert task is not None and workflow is not None and initial_request is not None
+        initial_request.status = "completed"
+        coordinator = await session.get(AgentProfile, "coordinator")
+        assert coordinator is not None
+
+        # Simulate a worker result that already reached the coordinator and
+        # then failed during the coordinator's routing-proposal submission.
+        inbound = A2AMessage(
+            task_id="task-1",
+            conversation_id="conv-1",
+            author_id="writer",
+            logical_from_id="writer",
+            logical_to_id="coordinator",
+            return_to_profile_id="writer",
+            kind="result",
+            content="Worker result that still needs routing.",
+        )
+        session.add(inbound)
+        await session.flush()
+        failed_request_id = await service._create_run_and_request(
+            session,
+            task=task,
+            workflow=workflow,
+            profile=coordinator,
+            objective="Route worker result",
+            action="wake_coordinator",
+            reason_code="worker_result_requires_routing",
+            reference_agent_run_id=None,
+            route_message=inbound,
+        )
+        failed_request = await session.get(WakeRequest, failed_request_id)
+        assert failed_request is not None
+        failed_run = await session.get(AgentRun, failed_request.agent_run_id)
+        assert failed_run is not None
+        binding = await session.get(SessionBinding, failed_request.target_session_binding_id)
+        assert binding is not None
+        task.status = "in_progress"
+        workflow.status = "paused"
+        workflow.phase = "routing"
+        failed_request.status = "failed"
+        failed_request.last_error_json = '{"code":"protocol_invalid"}'
+        failed_run.state = "failed"
+        failed_run.status_reason = "protocol_invalid"
+        failed_run.finished_at = _utcnow()
+        binding.status = "sleeping"
+
+    replay_request_id = await service.route_user_message(task_id="task-1", content="继续推进")
+
+    async with session_factory() as session:
+        replay_request = await session.get(WakeRequest, replay_request_id)
+        assert replay_request is not None
+        replay_run = await session.get(AgentRun, replay_request.agent_run_id)
+        user_requests = (
+            (
+                await session.execute(
+                    select(A2AMessage).where(
+                        A2AMessage.task_id == "task-1",
+                        A2AMessage.kind == "user_request",
+                        A2AMessage.content == "继续推进",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        workflow = await session.get(TaskWorkflow, "task-1")
+
+    assert replay_request.route_message_id == inbound.id
+    assert replay_request.status == "pending"
+    assert replay_run is not None
+    assert replay_run.inbound_message_id == inbound.id
+    assert user_requests == []
+    assert workflow is not None
+    assert workflow.status == "active"

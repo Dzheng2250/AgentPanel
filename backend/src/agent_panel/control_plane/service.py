@@ -4,14 +4,49 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import uuid4
 
-from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from agent_panel.control_plane.binding_registry import seed_member_bindings
+from agent_panel.control_plane.constants import (
+    CONTROL_PLANE_PROFILE_ID,
+    COORDINATOR_PROFILE_ID,
+    INPUT_REQUIRED_RUN_STATES,
+    INVALID_COORDINATOR_REASON_LIKE,
+    OPEN_REQUEST_STATES,
+    TERMINAL_TASK_STATES,
+    USER_PROFILE_ID,
+    WAKE_REQUEST_FAILED_STATES,
+    WORKFLOW_TERMINAL_STATES,
+    A2AMessageKind,
+    BindingState,
+    ChatMessageType,
+    ControlPlaneErrorCode,
+    DecisionAction,
+    ReasonCode,
+    RunState,
+    TaskState,
+    WakeRequestState,
+    WorkflowEventType,
+    WorkflowState,
+)
+from agent_panel.control_plane.context_builder import build_group_roster, build_snapshot_content
 from agent_panel.control_plane.domain import DecisionState, SessionResult, decide_next
+from agent_panel.control_plane.policy import (
+    DEFAULT_DEADLINE_MINUTES,
+    DUPLICATE_ROUTING_THRESHOLD,
+)
+from agent_panel.control_plane.prompts import (
+    COORDINATOR_REPAIR_OBJECTIVE_COMPLETE_TASK_EXAMPLE,
+    COORDINATOR_REPAIR_OBJECTIVE_FORWARD_EXAMPLE,
+    COORDINATOR_REPAIR_OBJECTIVE_TEMPLATE,
+    FIRST_TURN_OBJECTIVE,
+    RESOLVE_FAILURE_OBJECTIVE,
+    ROUTE_USER_MESSAGE_OBJECTIVE,
+)
+from agent_panel.control_plane.submission_validator import validate_submission_payload
 from agent_panel.db.control_plane_models import (
     A2AMessage,
     AgentDescriptor,
@@ -35,16 +70,9 @@ from agent_panel.db.models import (
     _utcnow,
 )
 
-TERMINAL_TASK_STATES = {"completed", "failed", "canceled", "aborted", "done"}
-OPEN_REQUEST_STATES = {"pending", "leased", "running", "retry_pending"}
 
-
-def _deadline(minutes: int = 15) -> str:
+def _deadline(minutes: int = DEFAULT_DEADLINE_MINUTES) -> str:
     return (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat()
-
-
-def _invalid_tool_result(error: str) -> dict:
-    return {"accepted": False, "error": error}
 
 
 class ControlPlaneError(RuntimeError):
@@ -58,7 +86,7 @@ class ControlPlaneService:
     async def bootstrap_task(
         self,
         task_id: str,
-        coordinator_profile_id: str = "coordinator",
+        coordinator_profile_id: str = COORDINATOR_PROFILE_ID,
         *,
         session: AsyncSession | None = None,
     ) -> str:
@@ -92,11 +120,11 @@ class ControlPlaneService:
                 legacy_message = A2AMessage(
                     task_id=task.id,
                     conversation_id=str(uuid4()),
-                    author_id="user",
-                    logical_from_id="user",
-                    logical_to_id="coordinator",
-                    return_to_profile_id="user",
-                    kind="user_request",
+                    author_id=USER_PROFILE_ID,
+                    logical_from_id=USER_PROFILE_ID,
+                    logical_to_id=COORDINATOR_PROFILE_ID,
+                    return_to_profile_id=USER_PROFILE_ID,
+                    kind=A2AMessageKind.USER_REQUEST.value,
                     content=f"{task.title}\n\n{task.description}",
                 )
                 session.add(legacy_message)
@@ -125,20 +153,20 @@ class ControlPlaneService:
         task = await session.get(Task, task_id)
         profile = await session.get(AgentProfile, coordinator_profile_id)
         if task is None:
-            raise ControlPlaneError("task_not_found")
+            raise ControlPlaneError(ControlPlaneErrorCode.TASK_NOT_FOUND.value)
         if profile is None or not profile.is_active:
-            raise ControlPlaneError("coordinator_unavailable")
+            raise ControlPlaneError(ControlPlaneErrorCode.COORDINATOR_UNAVAILABLE.value)
         workflow = TaskWorkflow(task_id=task_id)
         session.add(workflow)
         inbound = A2AMessage(
             task_id=task.id,
             conversation_id=str(uuid4()),
-            author_id="user",
-            logical_from_id="user",
-            logical_to_id="coordinator",
+            author_id=USER_PROFILE_ID,
+            logical_from_id=USER_PROFILE_ID,
+            logical_to_id=COORDINATOR_PROFILE_ID,
             kind="user_request",
             content=f"{task.title}\n\n{task.description}",
-            return_to_profile_id="user",
+            return_to_profile_id=USER_PROFILE_ID,
         )
         session.add(inbound)
         await session.flush()
@@ -148,82 +176,15 @@ class ControlPlaneService:
             task=task,
             workflow=workflow,
             profile=profile,
-            objective="Analyze the task and choose the first single routing action.",
-            action="wake_coordinator",
-            reason_code="task_created",
+            objective=FIRST_TURN_OBJECTIVE,
+            action=DecisionAction.WAKE_COORDINATOR.value,
+            reason_code=ReasonCode.TASK_CREATED.value,
             reference_agent_run_id=None,
             route_message=inbound,
         )
 
     async def _seed_member_bindings(self, session: AsyncSession, task: Task) -> None:
-        """Eagerly register SessionBinding rows for every active group member.
-
-        Without this, the Control Plane only knows about role bindings that
-        a prior dispatch already created — leaving the coordinator blind to
-        "is new_dou available?" until it first forwards to new_dou. That
-        makes routing unobservable to the user (UI sees 1 binding, not N)
-        and creates a single point of failure: if the coordinator is busy
-        or buggy, no other role is registered to be dispatched.
-
-        v1.4.0+: every active member of the task's group (excluding
-        ``coordinator`` and ``user``) gets a SessionBinding row at
-        bootstrap time, with ``status='sleeping'`` and
-        ``external_session_id=None``. The actual Claude provider session
-        is created lazily by ``dispatcher.execute`` on first wake, so
-        cold-start cost stays bounded.
-
-        Idempotency: existing rows are left untouched, so re-bootstrap
-        (or resume of a paused task via ``route_user_message``) is safe.
-        """
-        member_ids = (
-            (
-                await session.execute(
-                    select(AgentProfile.id)
-                    .join(
-                        AgentGroupMembership,
-                        AgentGroupMembership.agent_profile_id == AgentProfile.id,
-                    )
-                    .where(
-                        AgentGroupMembership.group_id == task.group_id,
-                        AgentProfile.is_active.is_(True),
-                        AgentProfile.id != "user",
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-
-        for member_id in member_ids:
-            if member_id == "coordinator":
-                # Coordinator binding is created by _create_run_and_request
-                # below; keep that single source of truth.
-                continue
-            profile_row = await session.get(AgentProfile, member_id)
-            if profile_row is None:
-                continue
-            existing = (
-                await session.execute(
-                    select(SessionBinding).where(
-                        SessionBinding.task_id == task.id,
-                        SessionBinding.agent_profile_id == member_id,
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                continue
-            session.add(
-                SessionBinding(
-                    id=str(uuid4()),
-                    task_id=task.id,
-                    agent_profile_id=member_id,
-                    provider=profile_row.backend,
-                    cwd=task.workspace_path,
-                    status="sleeping",
-                    external_session_id=None,
-                    metadata_json="{}",
-                )
-            )
+        await seed_member_bindings(session, task)
 
     async def _create_run_and_request(
         self,
@@ -245,12 +206,12 @@ class ControlPlaneService:
                     select(AgentRun).where(
                         AgentRun.task_id == task.id,
                         AgentRun.agent_profile_id == profile.id,
-                        AgentRun.state.in_({"input_required", "auth_required"}),
+                        AgentRun.state.in_(INPUT_REQUIRED_RUN_STATES),
                     )
                 )
             ).scalars()
             for waiting_run in waiting_runs:
-                waiting_run.state = "completed"
+                waiting_run.state = WakeRequestState.COMPLETED.value
                 waiting_run.status_reason = "resolved_by_new_route_message"
                 waiting_run.finished_at = _utcnow()
                 waiting_run.updated_at = _utcnow()
@@ -311,68 +272,14 @@ class ControlPlaneService:
         )
         session.add(decision)
         await session.flush()
-        is_coordinator = profile.id == "coordinator"
-        members = await self._build_group_roster(session, task.group_id) if is_coordinator else []
-        conversation_history: list[dict[str, str]] = []
-        if is_coordinator:
-            conversation_rows = (
-                (
-                    await session.execute(
-                        select(A2AMessage)
-                        .where(A2AMessage.conversation_id == route_message.conversation_id)
-                        .order_by(A2AMessage.created_at.desc())
-                        .limit(10)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            conversation_history = [
-                {
-                    "message_id": item.id,
-                    "kind": item.kind,
-                    "logical_from_id": item.logical_from_id,
-                    "logical_to_id": item.logical_to_id,
-                    "content": item.content,
-                }
-                for item in reversed(conversation_rows)
-            ]
-        route_envelope = {
-            "message_id": route_message.id,
-            "conversation_id": route_message.conversation_id,
-            "kind": route_message.kind,
-            "logical_from_id": route_message.logical_from_id,
-            "logical_to_id": route_message.logical_to_id,
-            "return_to_profile_id": route_message.return_to_profile_id,
-            "in_reply_to_id": route_message.in_reply_to_id,
-            "content": route_message.content,
-        }
-        task_context = (
-            {"id": task.id, "title": task.title, "description": task.description}
-            if is_coordinator
-            else {"id": task.id, "title": task.title}
+        snapshot_content = await build_snapshot_content(
+            session,
+            task=task,
+            workflow=workflow,
+            route_message=route_message,
+            objective=objective,
+            is_coordinator=profile.id == COORDINATOR_PROFILE_ID,
         )
-        snapshot_content: dict[str, Any] = {
-            "contract_version": "2.1",
-            "task": task_context,
-            "objective": objective,
-            "inbound_message": route_envelope,
-            "workflow": {
-                "status": workflow.status,
-                "phase": workflow.phase,
-                "state_version": workflow.state_version,
-            },
-            "collaboration": {
-                "routing_policy": (
-                    "You are the only semantic router. Return one routing_proposal."
-                    if is_coordinator
-                    else "Respond only to this inbound request. Your result returns through coordinator."
-                ),
-            },
-        }
-        if is_coordinator:
-            snapshot_content["conversation_history"] = conversation_history
-            snapshot_content["collaboration"]["members"] = members
         snapshot = ContextSnapshot(
             task_id=task.id,
             agent_run_id=run.id,
@@ -395,7 +302,7 @@ class ControlPlaneService:
         session.add(
             WorkflowEvent(
                 task_id=task.id,
-                event_type="wake_request.created",
+                event_type=WorkflowEventType.WAKE_REQUEST_CREATED.value,
                 actor_id=profile.id,
                 state_version=workflow.state_version,
                 payload_json=json.dumps(
@@ -412,46 +319,7 @@ class ControlPlaneService:
 
     @staticmethod
     async def _build_group_roster(session: AsyncSession, group_id: str | None) -> list[dict]:
-        rows = (
-            await session.execute(
-                select(AgentProfile, AgentGroupMembership.role_in_group)
-                .join(
-                    AgentGroupMembership,
-                    AgentGroupMembership.agent_profile_id == AgentProfile.id,
-                )
-                .where(
-                    AgentGroupMembership.group_id == group_id,
-                    AgentProfile.is_active.is_(True),
-                )
-                .order_by(AgentProfile.id)
-            )
-        ).all()
-        roster = [
-            {
-                "profile_id": profile.id,
-                "display_name": profile.display_name,
-                "role": profile.role,
-                "role_in_group": role_in_group,
-                "capabilities": json.loads(profile.capabilities_json or "[]"),
-                "collaboration_brief": profile.description or profile.system_prompt[:500],
-            }
-            for profile, role_in_group in rows
-        ]
-        if not any(member["profile_id"] == "coordinator" for member in roster):
-            coordinator = await session.get(AgentProfile, "coordinator")
-            if coordinator is not None and coordinator.is_active:
-                roster.append(
-                    {
-                        "profile_id": coordinator.id,
-                        "display_name": coordinator.display_name,
-                        "role": coordinator.role,
-                        "role_in_group": "coordinator",
-                        "capabilities": json.loads(coordinator.capabilities_json or "[]"),
-                        "collaboration_brief": coordinator.description
-                        or coordinator.system_prompt[:500],
-                    }
-                )
-        return roster
+        return await build_group_roster(session, group_id)
 
     async def submit_result(
         self,
@@ -466,7 +334,7 @@ class ControlPlaneService:
         async with self.session_factory() as session, session.begin():
             request = await session.get(WakeRequest, wake_request_id)
             if request is None:
-                raise ControlPlaneError("wake_request_not_found")
+                raise ControlPlaneError(ControlPlaneErrorCode.WAKE_REQUEST_NOT_FOUND.value)
             existing = (
                 await session.execute(
                     select(SessionOutput).where(SessionOutput.wake_request_id == request.id)
@@ -474,42 +342,42 @@ class ControlPlaneService:
             ).scalar_one_or_none()
             if existing is not None:
                 return {"accepted": True, "duplicate": True, "response_id": existing.response_id}
-            if request.status not in {"leased", "running"}:
-                raise ControlPlaneError(f"wake_request_not_running:{request.status}")
+            if request.status not in {
+                WakeRequestState.LEASED.value,
+                WakeRequestState.RUNNING.value,
+            }:
+                raise ControlPlaneError(
+                    f"{ControlPlaneErrorCode.WAKE_REQUEST_NOT_RUNNING.value}:{request.status}"
+                )
             run = await session.get(AgentRun, request.agent_run_id)
             binding = await session.get(SessionBinding, request.target_session_binding_id)
             workflow = await session.get(TaskWorkflow, request.task_id)
             task = await session.get(Task, request.task_id)
             inbound = await session.get(A2AMessage, request.route_message_id)
-            if run is not None and run.agent_profile_id == "coordinator":
-                proposal_payload = (
-                    payload.get("routing_proposal") if isinstance(payload, dict) else None
-                )
-                if not isinstance(proposal_payload, dict):
-                    return _invalid_tool_result("coordinator_routing_proposal_object_required")
-                payload = dict(payload)
-                payload["routing_proposal"] = {
-                    **proposal_payload,
-                    "in_reply_to_message_id": request.route_message_id,
-                }
-            elif (
-                isinstance(payload, dict)
-                and "routing_proposal" in payload
-                and payload.get("routing_proposal") is not None
-            ):
-                return _invalid_tool_result("worker_routing_proposal_forbidden")
-            try:
-                result = SessionResult.model_validate(payload)
-            except ValidationError as exc:
-                return _invalid_tool_result(str(exc))
+            source_profile_id = run.agent_profile_id if run is not None else ""
+            validated = validate_submission_payload(
+                payload,
+                source_profile_id=source_profile_id,
+                route_message_id=request.route_message_id,
+            )
+            if isinstance(validated, dict):
+                return validated
+            result = validated
             if not all((run, binding, workflow, task, inbound)):
-                raise ControlPlaneError("control_plane_state_missing")
+                raise ControlPlaneError(ControlPlaneErrorCode.CONTROL_PLANE_STATE_MISSING.value)
             assert run is not None and binding is not None
             assert workflow is not None and task is not None and inbound is not None
-            if run.agent_profile_id != "coordinator" and result.routing_proposal is not None:
-                raise ControlPlaneError("worker_cannot_submit_routing_proposal")
-            if run.agent_profile_id != "coordinator" and not result.outbound_message:
-                raise ControlPlaneError("worker_outbound_message_required")
+            if (
+                run.agent_profile_id != COORDINATOR_PROFILE_ID
+                and result.routing_proposal is not None
+            ):
+                raise ControlPlaneError(
+                    ControlPlaneErrorCode.WORKER_CANNOT_SUBMIT_ROUTING_PROPOSAL.value
+                )
+            if run.agent_profile_id != COORDINATOR_PROFILE_ID and not result.outbound_message:
+                raise ControlPlaneError(
+                    ControlPlaneErrorCode.WORKER_OUTBOUND_MESSAGE_REQUIRED.value
+                )
 
             output = SessionOutput(
                 response_id=str(uuid4()),
@@ -538,12 +406,12 @@ class ControlPlaneService:
                         data_json=json.dumps(item.data, ensure_ascii=False),
                     )
                 )
-            request.status = "completed"
+            request.status = WakeRequestState.COMPLETED.value
             request.lease_owner = None
             request.lease_until = None
             request.updated_at = _utcnow()
             binding.current_request_id = None
-            binding.status = "sleeping"
+            binding.status = BindingState.SLEEPING.value
             binding.last_active_at = _utcnow()
             binding.total_cost_usd += cost_usd
             run.state = result.state
@@ -561,7 +429,9 @@ class ControlPlaneService:
                     work_item_id=run.work_item_id,
                     author_id=run.agent_profile_id,
                     author_type="agent",
-                    type="summary" if result.final else "text",
+                    type=ChatMessageType.SUMMARY.value
+                    if result.final
+                    else ChatMessageType.TEXT.value,
                     content=result.outbound_message or result.summary,
                 )
             )
@@ -581,18 +451,18 @@ class ControlPlaneService:
             routed_input = inbound
             if run.agent_profile_id != "coordinator":
                 kind = (
-                    "input_request"
-                    if result.state in {"input_required", "auth_required"}
-                    else "result"
+                    A2AMessageKind.INPUT_REQUEST.value
+                    if result.state in INPUT_REQUIRED_RUN_STATES
+                    else A2AMessageKind.RESULT.value
                     if result.state == "completed"
-                    else "error"
+                    else A2AMessageKind.ERROR.value
                 )
                 routed_input = A2AMessage(
                     task_id=task.id,
                     conversation_id=inbound.conversation_id,
                     author_id=run.agent_profile_id,
                     logical_from_id=run.agent_profile_id,
-                    logical_to_id="coordinator",
+                    logical_to_id=COORDINATOR_PROFILE_ID,
                     source_run_id=run.id,
                     source_output_id=output.id,
                     in_reply_to_id=inbound.id,
@@ -638,7 +508,7 @@ class ControlPlaneService:
                 )
             )
         ).scalars()
-        profile_ids = frozenset({*group_profiles, "coordinator"})
+        profile_ids = frozenset({*group_profiles, COORDINATOR_PROFILE_ID})
         open_count = (
             await session.execute(
                 select(func.count(WakeRequest.id)).where(
@@ -651,7 +521,7 @@ class ControlPlaneService:
             await session.execute(
                 select(func.count(AgentRun.id)).where(
                     AgentRun.task_id == task.id,
-                    AgentRun.state.in_({"input_required", "auth_required"}),
+                    AgentRun.state.in_(INPUT_REQUIRED_RUN_STATES),
                     AgentRun.id != source_run.id,
                 )
             )
@@ -660,7 +530,7 @@ class ControlPlaneService:
             DecisionState(
                 task_terminal=task.status in TERMINAL_TASK_STATES,
                 source_profile_id=source_run.agent_profile_id,
-                coordinator_profile_id="coordinator",
+                coordinator_profile_id=COORDINATOR_PROFILE_ID,
                 available_profiles=profile_ids,
                 inbound_message_id=inbound.id,
                 default_return_profile_id=inbound.return_to_profile_id,
@@ -687,12 +557,12 @@ class ControlPlaneService:
             )
             return
 
-        if decision.reason_code.startswith("invalid_coordinator"):
+        if decision.reason_code.startswith(ReasonCode.INVALID_COORDINATOR_PROPOSAL.value):
             prior_invalid = (
                 await session.execute(
                     select(func.count(DispatchDecision.id)).where(
                         DispatchDecision.task_id == task.id,
-                        DispatchDecision.reason_code.like("invalid_coordinator%"),
+                        DispatchDecision.reason_code.like(INVALID_COORDINATOR_REASON_LIKE),
                     )
                 )
             ).scalar_one()
@@ -701,67 +571,28 @@ class ControlPlaneService:
                     task_id=task.id,
                     based_on_event_id=inbound.id,
                     based_on_state_version=workflow.state_version,
-                    action="wait" if prior_invalid == 0 else "ask_user",
+                    action=DecisionAction.WAIT.value
+                    if prior_invalid == 0
+                    else DecisionAction.ASK_USER.value,
                     reason_code=decision.reason_code,
                 )
             )
             if prior_invalid == 0:
-                coordinator = await session.get(AgentProfile, "coordinator")
+                coordinator = await session.get(AgentProfile, COORDINATOR_PROFILE_ID)
                 assert coordinator is not None
                 example_complete_task = json.dumps(
-                    {
-                        "state": "completed",
-                        "summary": "Task distributed; awaiting performers' outputs.",
-                        "outbound_message": (
-                            "Routing concluded for this turn; further dispatch waits for "
-                            "the next user message."
-                        ),
-                        "routing_proposal": {
-                            "action": "complete_task",
-                            "reason": (
-                                "All active group members are accounted for in subsequent "
-                                "delegations; this turn has no remaining dispatch."
-                            ),
-                        },
-                    },
+                    COORDINATOR_REPAIR_OBJECTIVE_COMPLETE_TASK_EXAMPLE,
                     ensure_ascii=False,
                     indent=2,
                 )
                 example_forward = json.dumps(
-                    {
-                        "state": "completed",
-                        "summary": "Hand the message to <target_profile_id> for this turn.",
-                        "routing_proposal": {
-                            "action": "forward",
-                            "target_profile_id": "<one of the active members>",
-                            "objective": "One concrete sentence: what this role should do.",
-                            "forwarded_content": "The complete content the target role will see.",
-                            "reason": "Why this target should handle the message.",
-                        },
-                    },
+                    COORDINATOR_REPAIR_OBJECTIVE_FORWARD_EXAMPLE,
                     ensure_ascii=False,
                     indent=2,
                 )
-                objective = (
-                    "PROTOCOL REPAIR — prior submit_turn_result was rejected because the "
-                    "routing_proposal field was missing, null, an empty string, or otherwise "
-                    "not a structured object. The MCP server's 'accepted' response only "
-                    "confirms the call landed; the Control Plane validates the proposal "
-                    "AFTER the handler returns.\n\n"
-                    "You MUST call submit_turn_result exactly ONCE with a routing_proposal "
-                    "object. Pick the action that fits this turn:\n"
-                    "  - forward to a known active member (set target_profile_id + objective "
-                    "+ forwarded_content + reason)\n"
-                    "  - ask_user when you genuinely need more input (set forwarded_content + "
-                    "reason)\n"
-                    "  - complete_task when the task is done or there is no legal target to "
-                    "dispatch to next (set in_reply_to_message_id + reason; forwarded_content "
-                    "optional)\n"
-                    "  - pause_task when the workflow should hold for external reasons\n\n"
-                    "Control Plane injects all correlation metadata automatically; do not include "
-                    "message ids, request ids, run ids, session ids, or state versions.\n\n"
-                    f"Example — complete_task:\n```json\n{example_complete_task}\n```\n\n"
-                    f"Example — forward:\n```json\n{example_forward}\n```"
+                objective = COORDINATOR_REPAIR_OBJECTIVE_TEMPLATE.format(
+                    repair_example_complete_task_json=example_complete_task,
+                    repair_example_forward_json=example_forward,
                 )
                 await self._create_run_and_request(
                     session,
@@ -769,24 +600,28 @@ class ControlPlaneService:
                     workflow=workflow,
                     profile=coordinator,
                     objective=objective,
-                    action="wake_coordinator",
-                    reason_code="proposal_repair",
+                    action=DecisionAction.WAKE_COORDINATOR.value,
+                    reason_code=ReasonCode.PROPOSAL_REPAIR.value,
                     reference_agent_run_id=source_run.id,
                     route_message=inbound,
                 )
             else:
-                workflow.status = "paused"
+                workflow.status = WorkflowState.PAUSED.value
                 session.add(
                     WorkflowEvent(
                         task_id=task.id,
-                        event_type="user_input_required",
+                        event_type=WorkflowEventType.USER_INPUT_REQUIRED.value,
                         state_version=workflow.state_version,
                         payload_json=json.dumps({"reason": decision.reason_code}),
                     )
                 )
             return
 
-        if decision.action in {"ask_user", "wait", "pause_task"}:
+        if decision.action in {
+            DecisionAction.ASK_USER.value,
+            DecisionAction.WAIT.value,
+            DecisionAction.PAUSE_TASK.value,
+        }:
             session.add(
                 DispatchDecision(
                     task_id=task.id,
@@ -799,18 +634,18 @@ class ControlPlaneService:
                     else "{}",
                 )
             )
-            if decision.action == "pause_task":
-                workflow.status = "paused"
-            if decision.action == "ask_user" and decision.forwarded_content:
+            if decision.action == DecisionAction.PAUSE_TASK.value:
+                workflow.status = WorkflowState.PAUSED.value
+            if decision.action == DecisionAction.ASK_USER.value and decision.forwarded_content:
                 user_message = A2AMessage(
                     task_id=task.id,
                     conversation_id=inbound.conversation_id,
-                    author_id="coordinator",
+                    author_id=COORDINATOR_PROFILE_ID,
                     logical_from_id=inbound.logical_from_id,
                     logical_to_id="user",
                     in_reply_to_id=inbound.id,
                     return_to_profile_id=inbound.logical_from_id,
-                    kind=decision.message_kind or "input_request",
+                    kind=decision.message_kind or A2AMessageKind.INPUT_REQUEST.value,
                     content=decision.forwarded_content,
                     context_refs_json=json.dumps([f"message:{inbound.id}"]),
                 )
@@ -818,31 +653,33 @@ class ControlPlaneService:
                 session.add(
                     Message(
                         task_id=task.id,
-                        author_id="coordinator",
+                        author_id=COORDINATOR_PROFILE_ID,
                         author_type="agent",
-                        type="clarification",
+                        type=ChatMessageType.CLARIFICATION.value,
                         content=decision.forwarded_content,
                     )
                 )
             return
 
         target_id = (
-            "coordinator" if decision.action == "wake_coordinator" else decision.target_profile_id
+            COORDINATOR_PROFILE_ID
+            if decision.action == DecisionAction.WAKE_COORDINATOR.value
+            else decision.target_profile_id
         )
         profile = await session.get(AgentProfile, target_id)
         if profile is None or not profile.is_active:
-            workflow.status = "paused"
+            workflow.status = WorkflowState.PAUSED.value
             session.add(
                 WorkflowEvent(
                     task_id=task.id,
-                    event_type="workflow.stalled",
+                    event_type=WorkflowEventType.WORKFLOW_STALLED.value,
                     state_version=workflow.state_version,
                     payload_json=json.dumps({"reason": "target_unavailable", "target": target_id}),
                 )
             )
             return
 
-        if decision.action == "wake_coordinator":
+        if decision.action == DecisionAction.WAKE_COORDINATOR.value:
             route_message = inbound
         else:
             assert decision.forwarded_content is not None
@@ -850,12 +687,12 @@ class ControlPlaneService:
             route_message = A2AMessage(
                 task_id=task.id,
                 conversation_id=inbound.conversation_id,
-                author_id="coordinator",
+                author_id=COORDINATOR_PROFILE_ID,
                 logical_from_id=logical_from,
                 logical_to_id=profile.id,
                 in_reply_to_id=inbound.id,
                 return_to_profile_id=logical_from,
-                kind=decision.message_kind or "delegation",
+                kind=decision.message_kind or A2AMessageKind.DELEGATION.value,
                 content=decision.forwarded_content,
                 context_refs_json=json.dumps([f"message:{inbound.id}"]),
             )
@@ -869,12 +706,12 @@ class ControlPlaneService:
                     )
                 )
             ).scalar_one()
-            if duplicate_count >= 2:
-                workflow.status = "paused"
+            if duplicate_count >= DUPLICATE_ROUTING_THRESHOLD:
+                workflow.status = WorkflowState.PAUSED.value
                 session.add(
                     WorkflowEvent(
                         task_id=task.id,
-                        event_type="workflow.stalled",
+                        event_type=WorkflowEventType.WORKFLOW_STALLED.value,
                         state_version=workflow.state_version,
                         payload_json=json.dumps({"reason": "routing_loop_detected"}),
                     )
@@ -884,9 +721,9 @@ class ControlPlaneService:
             session.add(
                 Message(
                     task_id=task.id,
-                    author_id="coordinator",
+                    author_id=COORDINATOR_PROFILE_ID,
                     author_type="agent",
-                    type="instruction",
+                    type=ChatMessageType.INSTRUCTION.value,
                     content=(
                         f"Route {route_message.logical_from_id} → {profile.id}: "
                         f"{route_message.content}"
@@ -911,8 +748,8 @@ class ControlPlaneService:
             workflow = await session.get(TaskWorkflow, task_id)
             if workflow is None:
                 return
-            workflow.status = "canceled"
-            workflow.phase = "canceled"
+            workflow.status = WorkflowState.CANCELED.value
+            workflow.phase = WorkflowState.CANCELED.value
             workflow.state_version += 1
             requests = list(
                 (
@@ -927,10 +764,10 @@ class ControlPlaneService:
             busy_binding_ids = {
                 request.target_session_binding_id
                 for request in requests
-                if request.status in {"leased", "running"}
+                if request.status in {WakeRequestState.LEASED.value, WakeRequestState.RUNNING.value}
             }
             for request in requests:
-                request.status = "canceled"
+                request.status = WakeRequestState.CANCELED.value
                 request.lease_owner = None
                 request.lease_until = None
             bindings = (
@@ -943,7 +780,7 @@ class ControlPlaneService:
                     # The provider may not support cancellation. Keep the lease-visible busy
                     # marker until execute() returns so a resumed task cannot overlap turns.
                     continue
-                binding.status = "inactive"
+                binding.status = BindingState.INACTIVE.value
                 binding.current_request_id = None
             runs = (
                 await session.execute(select(AgentRun).where(AgentRun.task_id == task_id))
@@ -952,6 +789,158 @@ class ControlPlaneService:
                 if run.state not in {"completed", "failed", "rejected", "canceled"}:
                     run.state = "canceled"
                     run.finished_at = _utcnow()
+
+    @staticmethod
+    def _is_replay_user_command(content: str) -> bool:
+        normalized = content.strip().lower()
+        return normalized in {
+            "continue",
+            "retry",
+            "replay",
+            "resume",
+            "\u7ee7\u7eed",
+            "\u7ee7\u7eed\u63a8\u8fdb",
+            "\u91cd\u8bd5",
+            "\u6062\u590d",
+        }
+
+    async def _latest_replayable_failed_route_request(
+        self,
+        session: AsyncSession,
+        task_id: str,
+    ) -> WakeRequest | None:
+        open_request = (
+            await session.execute(
+                select(WakeRequest)
+                .where(
+                    WakeRequest.task_id == task_id,
+                    WakeRequest.status.in_(OPEN_REQUEST_STATES),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if open_request is not None:
+            return None
+        candidates = (
+            await session.execute(
+                select(WakeRequest)
+                .where(
+                    WakeRequest.task_id == task_id,
+                    WakeRequest.route_message_id.is_not(None),
+                    WakeRequest.status.in_(
+                        {
+                            WakeRequestState.FAILED.value,
+                            WakeRequestState.DEAD_LETTER.value,
+                            WakeRequestState.CANCELED.value,
+                        }
+                    ),
+                )
+                .order_by(WakeRequest.updated_at.desc(), WakeRequest.created_at.desc())
+            )
+        ).scalars()
+        for request in candidates:
+            last_error = json.loads(request.last_error_json or "{}")
+            if last_error.get("code") != "protocol_invalid":
+                continue
+            run = await session.get(AgentRun, request.agent_run_id)
+            if run is None or run.agent_profile_id != COORDINATOR_PROFILE_ID:
+                continue
+            route_message = await session.get(A2AMessage, request.route_message_id)
+            if route_message is None or route_message.kind == A2AMessageKind.USER_REQUEST.value:
+                continue
+            routed_child = (
+                await session.execute(
+                    select(A2AMessage)
+                    .where(
+                        A2AMessage.task_id == task_id,
+                        A2AMessage.in_reply_to_id == request.route_message_id,
+                        A2AMessage.kind.in_(
+                            {
+                                A2AMessageKind.DELEGATION.value,
+                                A2AMessageKind.REPLY.value,
+                                A2AMessageKind.INPUT_REQUEST.value,
+                                A2AMessageKind.ERROR.value,
+                            }
+                        ),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if routed_child is None:
+                return request
+        return None
+
+    async def _replay_failed_route_request(
+        self,
+        session: AsyncSession,
+        *,
+        task: Task,
+        workflow: TaskWorkflow,
+        coordinator: AgentProfile,
+        failed_request: WakeRequest,
+    ) -> str:
+        route_message = await session.get(A2AMessage, failed_request.route_message_id)
+        failed_run = await session.get(AgentRun, failed_request.agent_run_id)
+        binding = await session.get(SessionBinding, failed_request.target_session_binding_id)
+        if route_message is None:
+            raise ControlPlaneError(ControlPlaneErrorCode.CONTROL_PLANE_STATE_MISSING.value)
+        task.status = TaskState.IN_PROGRESS.value
+        workflow.status = WorkflowState.ACTIVE.value
+        workflow.phase = WorkflowState.ROUTING.value
+        workflow.state_version += 1
+        workflow.last_progress_at = _utcnow()
+        workflow.updated_at = _utcnow()
+        if failed_run is not None and failed_run.state not in {
+            RunState.COMPLETED.value,
+            RunState.FAILED.value,
+            RunState.REJECTED.value,
+            WakeRequestState.CANCELED.value,
+        }:
+            failed_run.state = RunState.FAILED.value
+            failed_run.status_reason = "protocol_invalid"
+            failed_run.finished_at = failed_run.finished_at or _utcnow()
+            failed_run.updated_at = _utcnow()
+        if binding is not None:
+            external_session_id = binding.external_session_id
+            binding.external_session_id = None
+            binding.metadata_json = "{}"
+            binding.status = BindingState.SLEEPING.value
+            binding.current_request_id = None
+            if external_session_id:
+                provider_session = (
+                    await session.execute(
+                        select(AgentSession).where(AgentSession.session_id == external_session_id)
+                    )
+                ).scalar_one_or_none()
+                if provider_session is not None:
+                    provider_session.is_active = False
+                    provider_session.last_active_at = _utcnow()
+        session.add(
+            WorkflowEvent(
+                task_id=task.id,
+                event_type=WorkflowEventType.WORKFLOW_RESUMED.value,
+                actor_id=USER_PROFILE_ID,
+                state_version=workflow.state_version,
+                payload_json=json.dumps(
+                    {
+                        "reason": "replay_failed_route",
+                        "failed_request_id": failed_request.id,
+                        "route_message_id": route_message.id,
+                    }
+                ),
+            )
+        )
+        return await self._create_run_and_request(
+            session,
+            task=task,
+            workflow=workflow,
+            profile=coordinator,
+            objective=f"Retry routing failed message from {route_message.logical_from_id}.",
+            action=DecisionAction.WAKE_COORDINATOR.value,
+            reason_code=ReasonCode.PROPOSAL_REPAIR.value,
+            reference_agent_run_id=failed_run.id if failed_run is not None else None,
+            route_message=route_message,
+        )
 
     async def route_control_plane_error(
         self,
@@ -963,18 +952,18 @@ class ControlPlaneService:
         async with self.session_factory() as session, session.begin():
             task = await session.get(Task, task_id)
             workflow = await session.get(TaskWorkflow, task_id)
-            coordinator = await session.get(AgentProfile, "coordinator")
+            coordinator = await session.get(AgentProfile, COORDINATOR_PROFILE_ID)
             if not all((task, workflow, coordinator)):
-                raise ControlPlaneError("control_plane_state_missing")
+                raise ControlPlaneError(ControlPlaneErrorCode.CONTROL_PLANE_STATE_MISSING.value)
             assert task is not None and workflow is not None and coordinator is not None
             route_message = A2AMessage(
                 task_id=task.id,
                 conversation_id=str(uuid4()),
-                author_id="control-plane",
-                logical_from_id=source_profile_id or "control-plane",
-                logical_to_id="coordinator",
-                return_to_profile_id="user",
-                kind="error",
+                author_id=CONTROL_PLANE_PROFILE_ID,
+                logical_from_id=source_profile_id or CONTROL_PLANE_PROFILE_ID,
+                logical_to_id=COORDINATOR_PROFILE_ID,
+                return_to_profile_id=USER_PROFILE_ID,
+                kind=A2AMessageKind.ERROR.value,
                 content=f"Control-plane failure: {reason}",
             )
             session.add(route_message)
@@ -984,8 +973,8 @@ class ControlPlaneService:
                 task=task,
                 workflow=workflow,
                 profile=coordinator,
-                objective="Resolve the control-plane failure or ask the user for help.",
-                action="wake_coordinator",
+                objective=RESOLVE_FAILURE_OBJECTIVE,
+                action=DecisionAction.WAKE_COORDINATOR.value,
                 reason_code=reason,
                 reference_agent_run_id=None,
                 route_message=route_message,
@@ -998,26 +987,31 @@ class ControlPlaneService:
         content: str,
         mentions: list[str] | None = None,
         in_reply_to_id: str | None = None,
-        return_to_profile_id: str = "user",
+        return_to_profile_id: str = USER_PROFILE_ID,
     ) -> str:
         """Route every user message through the task coordinator."""
         async with self.session_factory() as session, session.begin():
             task = await session.get(Task, task_id)
             workflow = await session.get(TaskWorkflow, task_id)
-            coordinator = await session.get(AgentProfile, "coordinator")
+            coordinator = await session.get(AgentProfile, COORDINATOR_PROFILE_ID)
             if task is None or workflow is None:
-                raise ControlPlaneError("task_not_initialized")
+                raise ControlPlaneError(ControlPlaneErrorCode.TASK_NOT_INITIALIZED.value)
             if coordinator is None or not coordinator.is_active:
-                raise ControlPlaneError("coordinator_unavailable")
-            if task.status in TERMINAL_TASK_STATES or workflow.status in {
-                "completed",
-                "canceled",
-                "paused",
-                "failed",
-            }:
-                task.status = "in_progress"
-                workflow.status = "active"
-                workflow.phase = "routing"
+                raise ControlPlaneError(ControlPlaneErrorCode.COORDINATOR_UNAVAILABLE.value)
+            if self._is_replay_user_command(content):
+                failed_route = await self._latest_replayable_failed_route_request(session, task.id)
+                if failed_route is not None:
+                    return await self._replay_failed_route_request(
+                        session,
+                        task=task,
+                        workflow=workflow,
+                        coordinator=coordinator,
+                        failed_request=failed_route,
+                    )
+            if task.status in TERMINAL_TASK_STATES or workflow.status in WORKFLOW_TERMINAL_STATES:
+                task.status = TaskState.IN_PROGRESS.value
+                workflow.status = WorkflowState.ACTIVE.value
+                workflow.phase = WorkflowState.ROUTING.value
                 workflow.state_version += 1
                 workflow.last_progress_at = _utcnow()
                 bindings = (
@@ -1026,15 +1020,15 @@ class ControlPlaneService:
                     )
                 ).scalars()
                 for binding in bindings:
-                    if binding.status == "inactive":
-                        binding.status = "sleeping"
+                    if binding.status == BindingState.INACTIVE.value:
+                        binding.status = BindingState.SLEEPING.value
                         binding.current_request_id = None
                     latest_request = (
                         await session.execute(
                             select(WakeRequest)
                             .where(
                                 WakeRequest.target_session_binding_id == binding.id,
-                                WakeRequest.status.in_({"failed", "dead_letter"}),
+                                WakeRequest.status.in_(WAKE_REQUEST_FAILED_STATES),
                             )
                             .order_by(WakeRequest.created_at.desc())
                             .limit(1)
@@ -1049,7 +1043,7 @@ class ControlPlaneService:
                         external_session_id = binding.external_session_id
                         binding.external_session_id = None
                         binding.metadata_json = "{}"
-                        binding.status = "sleeping"
+                        binding.status = BindingState.SLEEPING.value
                         binding.current_request_id = None
                         if external_session_id:
                             provider_session = (
@@ -1065,8 +1059,8 @@ class ControlPlaneService:
                 session.add(
                     WorkflowEvent(
                         task_id=task.id,
-                        event_type="workflow.resumed",
-                        actor_id="user",
+                        event_type=WorkflowEventType.WORKFLOW_RESUMED.value,
+                        actor_id=USER_PROFILE_ID,
                         state_version=workflow.state_version,
                         payload_json=json.dumps({"reason": "user_message"}),
                     )
@@ -1075,9 +1069,9 @@ class ControlPlaneService:
             route_message = A2AMessage(
                 task_id=task.id,
                 conversation_id=parent.conversation_id if parent else str(uuid4()),
-                author_id="user",
-                logical_from_id="user",
-                logical_to_id="coordinator",
+                author_id=USER_PROFILE_ID,
+                logical_from_id=USER_PROFILE_ID,
+                logical_to_id=COORDINATOR_PROFILE_ID,
                 in_reply_to_id=in_reply_to_id,
                 return_to_profile_id=return_to_profile_id,
                 kind="user_request",
@@ -1094,9 +1088,9 @@ class ControlPlaneService:
                 task=task,
                 workflow=workflow,
                 profile=coordinator,
-                objective="Route the user message. Treat mentions as suggestions only.",
-                action="wake_coordinator",
-                reason_code="user_message",
+                objective=ROUTE_USER_MESSAGE_OBJECTIVE,
+                action=DecisionAction.WAKE_COORDINATOR.value,
+                reason_code=ReasonCode.USER_MESSAGE.value,
                 reference_agent_run_id=None,
                 route_message=route_message,
             )
@@ -1107,7 +1101,7 @@ class ControlPlaneService:
         task_id: str,
         profile_id: str,
         objective: str,
-        reason_code: str = "user_mention",
+        reason_code: str = ReasonCode.USER_MENTION.value,
     ) -> str:
         """Compatibility entrypoint: an explicit target is only a coordinator suggestion."""
         return await self.route_user_message(
@@ -1120,9 +1114,9 @@ class ControlPlaneService:
         async with self.session_factory() as session:
             run = await session.get(AgentRun, agent_run_id)
             if run is None:
-                raise ControlPlaneError("agent_run_not_found")
-            if run.state not in {"input_required", "auth_required"}:
-                raise ControlPlaneError("agent_run_not_waiting_for_input")
+                raise ControlPlaneError(ControlPlaneErrorCode.AGENT_RUN_NOT_FOUND.value)
+            if run.state not in INPUT_REQUIRED_RUN_STATES:
+                raise ControlPlaneError(ControlPlaneErrorCode.AGENT_RUN_NOT_WAITING_FOR_INPUT.value)
             inbound_message_id = run.inbound_message_id
             target_profile_id = run.agent_profile_id
             task_id = run.task_id
