@@ -97,13 +97,17 @@ class SubmissionSchemaBuilder:
                 {"type": "string", "enum": allowed_targets},
                 {"type": "null"},
             ],
-            "default": None,
             "description": (
                 "For action=forward, this MUST be one of the exact registered "
                 f"profile_id values for this task: {allowed_targets}. Do not use "
                 "display names, natural-language role names, or guessed aliases."
             ),
         }
+        properties.pop("outbound_message", None)
+        properties.pop("routing_hint", None)
+        for hidden_field in ("outbound_message", "routing_hint"):
+            if hidden_field in required:
+                required.remove(hidden_field)
         properties["routing_proposal"] = {
             "description": ROUTING_PROPOSAL_SCHEMA_DESCRIPTION,
             "$ref": "#/$defs/RoutingProposal",
@@ -116,7 +120,7 @@ class SubmissionSchemaBuilder:
         """Schema for a non-coordinator worker's ``submit_turn_result`` tool.
 
         - Requires ``outbound_message`` (non-empty).
-        - Forbids ``routing_proposal`` (only coordinators decide routing).
+        - Hides ``routing_proposal`` completely (only coordinators decide routing).
         - Drops the deprecated ``final`` field.
         """
         schema = deepcopy(self._base)
@@ -131,7 +135,10 @@ class SubmissionSchemaBuilder:
             "minLength": 1,
             "description": WORKER_OUTBOUND_MESSAGE_DESCRIPTION,
         }
-        properties["routing_proposal"] = {"type": "null", "default": None}
+        for hidden_field in ("routing_proposal", "routing_hint"):
+            properties.pop(hidden_field, None)
+            if hidden_field in required:
+                required.remove(hidden_field)
         if "outbound_message" not in required:
             required.append("outbound_message")
         return schema

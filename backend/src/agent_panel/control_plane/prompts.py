@@ -27,7 +27,7 @@ SYSTEM_INSTRUCTION_SUFFIX = (
     "result goes back through the Coordinator.\n"
     "- The Coordinator returns exactly one routing_proposal — a structured "
     "object, not null and not an empty string. For action=forward, copy one "
-    "profile_id verbatim from the deterministic routing_options.forward_targets "
+    "profile_id verbatim from the deterministic route directory "
     "list. Do not include message ids, request ids, run ids, session ids, "
     "leases, or state versions; the Control Plane injects those fields.\n"
     "- No role ever wakes another session, calls query(), or otherwise "
@@ -123,7 +123,7 @@ COORDINATOR_REPAIR_OBJECTIVE_TEMPLATE = (
     "  - ask_user when you genuinely need more input (set forwarded_content + "
     "reason)\n"
     "  - complete_task when the task is done or there is no legal target to "
-    "dispatch to next (set in_reply_to_message_id + reason; forwarded_content "
+    "dispatch to next (set reason; forwarded_content "
     "optional)\n"
     "  - pause_task when the workflow should hold for external reasons\n\n"
     "Control Plane injects all correlation metadata automatically; do not include "
@@ -169,9 +169,10 @@ COORDINATOR_REPAIR_OBJECTIVE_FORWARD_EXAMPLE: dict = {
 
 WAKE_PROMPT_HEADER = (
     "# WakeRequest\n\n"
-    "You will see only business content and deterministic routing options. "
-    "Internal ids, message ids, request ids, session ids, state versions, and leases "
-    "are intentionally hidden and injected by the Control Plane.\n\n"
+    "This is a plain-language work card generated from the Control Plane snapshot. "
+    "Use the business message and, for the Coordinator only, the deterministic route "
+    "directory below. Internal ids, message ids, request ids, session ids, state "
+    "versions, and leases are intentionally hidden and injected by the Control Plane.\n\n"
 )
 
 WAKE_PROMPT_FOOTER = (

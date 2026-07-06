@@ -522,6 +522,9 @@ async def test_build_prompt_hides_internal_control_metadata(session_factory) -> 
 
     prompt = Dispatcher._build_prompt(request, run, snapshot)
 
+    assert "```json" not in prompt
+    assert "## 可路由角色目录" in prompt
+    assert "`new_peng`" in prompt
     assert "请让捧哏接一句" in prompt
     assert "new_peng" in prompt
     for hidden in [

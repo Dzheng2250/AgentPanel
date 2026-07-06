@@ -25,6 +25,9 @@ def validate_submission_payload(
     structured proposal before Pydantic validation.
     """
     if source_profile_id == COORDINATOR_PROFILE_ID:
+        if isinstance(payload, dict) and "routing_hint" in payload:
+            payload = dict(payload)
+            payload.pop("routing_hint", None)
         proposal_payload = payload.get("routing_proposal") if isinstance(payload, dict) else None
         if not isinstance(proposal_payload, dict):
             return invalid_tool_result(
@@ -35,12 +38,19 @@ def validate_submission_payload(
             **proposal_payload,
             "in_reply_to_message_id": route_message_id,
         }
-    elif (
-        isinstance(payload, dict)
-        and "routing_proposal" in payload
-        and payload.get("routing_proposal") is not None
-    ):
-        return invalid_tool_result(ControlPlaneErrorCode.WORKER_ROUTING_PROPOSAL_FORBIDDEN.value)
+    elif isinstance(payload, dict):
+        if "routing_hint" in payload:
+            payload = dict(payload)
+            payload.pop("routing_hint", None)
+        if "routing_proposal" in payload:
+            proposal_payload = payload.get("routing_proposal")
+            if proposal_payload in (None, ""):
+                payload = dict(payload)
+                payload.pop("routing_proposal", None)
+            else:
+                return invalid_tool_result(
+                    ControlPlaneErrorCode.WORKER_ROUTING_PROPOSAL_FORBIDDEN.value
+                )
 
     try:
         return SessionResult.model_validate(payload)

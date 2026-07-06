@@ -302,6 +302,106 @@ async def test_worker_result_never_directly_dispatches_routing_hint(session_fact
     assert messages[-1].content == "A worker result"
 
 
+@pytest.mark.asyncio
+async def test_worker_empty_routing_proposal_string_is_ignored(session_factory) -> None:
+    service = ControlPlaneService(session_factory)
+    coordinator_request = await service.bootstrap_task("task-1")
+    async with session_factory() as session, session.begin():
+        request = await session.get(WakeRequest, coordinator_request)
+        request.status = "running"
+
+    await service.submit_result(
+        wake_request_id=coordinator_request,
+        payload={
+            "state": "completed",
+            "summary": "Delegate",
+            "routing_proposal": {
+                "action": "forward",
+                "target_profile_id": "writer",
+                "objective": "Write",
+                "forwarded_content": "Write a line",
+                "reason": "matching role",
+            },
+        },
+    )
+    async with session_factory() as session, session.begin():
+        worker_request = (
+            await session.execute(select(WakeRequest).where(WakeRequest.id != coordinator_request))
+        ).scalar_one()
+        worker_request.status = "running"
+
+    result = await service.submit_result(
+        wake_request_id=worker_request.id,
+        payload={
+            "state": "completed",
+            "summary": "Line ready",
+            "outbound_message": "A worker result",
+            "routing_hint": "",
+            "routing_proposal": "",
+        },
+    )
+
+    assert result["accepted"] is True
+    async with session_factory() as session:
+        outputs = (await session.execute(select(SessionOutput))).scalars().all()
+        requests = (await session.execute(select(WakeRequest))).scalars().all()
+    assert len(outputs) == 2
+    worker_output = outputs[-1]
+    assert worker_output.envelope_json is not None
+    output_envelope = json.loads(worker_output.envelope_json)
+    assert output_envelope["routing_proposal"] is None
+    assert output_envelope["routing_hint"] is None
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_worker_structured_routing_proposal_is_rejected(session_factory) -> None:
+    service = ControlPlaneService(session_factory)
+    coordinator_request = await service.bootstrap_task("task-1")
+    async with session_factory() as session, session.begin():
+        request = await session.get(WakeRequest, coordinator_request)
+        request.status = "running"
+
+    await service.submit_result(
+        wake_request_id=coordinator_request,
+        payload={
+            "state": "completed",
+            "summary": "Delegate",
+            "routing_proposal": {
+                "action": "forward",
+                "target_profile_id": "writer",
+                "objective": "Write",
+                "forwarded_content": "Write a line",
+                "reason": "matching role",
+            },
+        },
+    )
+    async with session_factory() as session, session.begin():
+        worker_request = (
+            await session.execute(select(WakeRequest).where(WakeRequest.id != coordinator_request))
+        ).scalar_one()
+        worker_request.status = "running"
+
+    result = await service.submit_result(
+        wake_request_id=worker_request.id,
+        payload={
+            "state": "completed",
+            "summary": "Line ready",
+            "outbound_message": "A worker result",
+            "routing_proposal": {
+                "action": "forward",
+                "target_profile_id": "reviewer",
+                "objective": "Bypass coordinator",
+                "forwarded_content": "Do not allow this",
+                "reason": "worker guessed",
+            },
+        },
+    )
+
+    assert result["accepted"] is False
+    assert result["error"] == "worker_routing_proposal_forbidden"
+
+
 async def _submit_running(service, factory, request_id: str, payload: dict) -> None:
     async with factory() as session, session.begin():
         request = await session.get(WakeRequest, request_id)
@@ -582,8 +682,13 @@ async def test_submission_tool_schema_is_role_specific(session_factory) -> None:
     coordinator_rp = coordinator_schema["properties"]["routing_proposal"]
     assert coordinator_rp["$ref"] == "#/$defs/RoutingProposal"
     assert "anyOf" not in coordinator_rp
+    assert "outbound_message" not in coordinator_schema["properties"]
+    assert "routing_hint" not in coordinator_schema["properties"]
     assert "outbound_message" in worker_schema["required"]
-    assert worker_schema["properties"]["routing_proposal"]["type"] == "null"
+    assert "routing_proposal" not in worker_schema["properties"]
+    assert "routing_proposal" not in worker_schema.get("required", [])
+    assert "routing_hint" not in worker_schema["properties"]
+    assert "routing_hint" not in worker_schema.get("required", [])
 
 
 @pytest.mark.asyncio

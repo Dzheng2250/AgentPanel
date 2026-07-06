@@ -41,7 +41,34 @@
 - Message 与 Artifact 分离；流式 delta 不作为可靠事实。
 - busy session 进入 mailbox，默认不 interrupt。
 
-## 4. 总体架构
+## 4. 一图概览：控制原理（简化）
+
+> 给"30 秒想明白这玩意怎么控"的人。完整组件图见 [§5 总体架构](#5-总体架构)。
+
+```mermaid
+flowchart TB
+    L0["L0 · User & Frontend<br/>user message / 视图"]
+    L1["L1 · API & WebSocket<br/>FastAPI 路由"]
+    L2["L2 · Control Plane（本项目核心）<br/>Service · Dispatcher · decide_next()<br/>唯一权威路由枢纽"]
+    L3["L3 · Database<br/>PanelTask / AgentRun / WakeRequest /<br/>SessionBinding / SessionOutput /<br/>DispatchDecision / WorkflowEvent"]
+    L4["L4 · Provider Session（黑盒）<br/>Claude Code · Codex · 其他"]
+
+    L0 -->|user message| L1
+    L1 -->|submit_result / route_user_message| L2
+    L2 <-->|读 / 写权威状态| L3
+    L2 <-->|WakeRequest + submit_turn_result + JSON-Schema| L4
+    L2 -->|next wake / ask_user| L1
+```
+
+**5 条硬控制约束**（L2 强制）：
+
+1. **L2 是唯一权威路由枢纽**。Worker 完成结果 → L2；L2 看到 `source != coordinator` 时强制 `wake_coordinator`；worker 不能直接 wake 另一个 worker。
+2. **L2 只看结构化字段决策**。`decide_next(state, result) → Decision` 是纯函数，不读 `summary` / `outbound_message` / 自然语言；Coordinator 提交 `RoutingProposal`（`action` + `target_profile_id` + `objective` + `forwarded_content`）由 L2 服务端校验。
+3. **L3 是权威，L2 内对象只作缓存**。所有状态转移走 DB 事务；服务重启 / 进程崩溃由 Reconciler 从 L3 重放。
+4. **L4 是黑盒，LLM 不写内部 ID**。`message_id` / `request_id` / `state_version` / `in_reply_to_message_id` 由 L2 服务端注入；`submit_turn_result` 工具的 JSON-Schema 不暴露这些字段。
+5. **L2 服务端校验后才推进状态**。MCP `submit_turn_result` 返回 `accepted` 只表示请求送达；`Pydantic` + `decide_next` 校验失败不会 advance state。
+
+## 5. 总体架构
 
 ```mermaid
 flowchart TB
@@ -89,7 +116,7 @@ flowchart TB
 
 图中 Event Ledger、AgentRun History 和 Outbox 是恢复依据；WebSocket 与流式输出不参与恢复。
 
-## 5. 四层协作模型
+## 6. 四层协作模型
 
 ### 5.1 Panel Orchestration Context
 
@@ -156,7 +183,7 @@ SessionBinding 负责 Provider session 的创建、恢复、消息投递、流�
 
 未来 Adapter 负责官方 A2A AgentCard、Task、Message、Part、Artifact 与内部模型的转换。PanelTask 不得直接序列化成官方 Task；通常由一个 AgentRun 映射为一个外部 A2A Task。
 
-## 6. 核心组件
+## 7. 核心组件
 
 ### 6.1 Agent Directory
 
@@ -261,7 +288,7 @@ Compiler 生成不可变 ContextSnapshot：
 
 Dispatcher 使用持久化 mailbox、lease、deadline 和 retry。Watchdog 检测 pending 超时、lease 过期、未消费 handoff、已满足 barrier、全体 sleeping 和长期无状态进展。二者都通过事件反馈 Control Plane。
 
-## 7. 标准信息流
+## 8. 标准信息流
 
 ```mermaid
 sequenceDiagram
@@ -313,7 +340,7 @@ flowchart LR
     Barrier -->|Quorum reached| Summary[Summarizing]
 ```
 
-## 8. 并发、一致性与恢复
+## 9. 并发、一致性与恢复
 
 - 每个 PanelTask 使用独立串行协调锁。
 - 每个 SessionBinding 最多一个 running WakeRequest。
@@ -324,7 +351,7 @@ flowchart LR
 - Provider 网络调用不进入数据库事务。
 - WebSocket 在提交后广播；断线后通过 REST/Event Ledger 恢复。
 
-## 9. 模块边界
+## 10. 模块边界
 
 ```mermaid
 flowchart LR
@@ -338,7 +365,7 @@ flowchart LR
 
 Domain 不依赖 FastAPI、SQLAlchemy、WebSocket、Provider SDK 或官方 A2A SDK。
 
-## 10. 验收标准
+## 11. 验收标准
 
 - 文档不声明内部协议兼容 LF A2A wire protocol。
 - PanelTask、WorkItem、AgentRun、SessionBinding、WakeRequest 无语义重叠。
