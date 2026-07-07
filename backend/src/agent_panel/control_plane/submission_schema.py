@@ -1,14 +1,13 @@
 """JSON-Schema construction for the ``submit_turn_result`` runtime tool.
 
-The dispatcher produces one of two role-specific tool schemas depending on
-whether the bound session belongs to the coordinator or a worker. The
-``SubmissionSchemaBuilder`` class encapsulates that branching so the
-dispatcher does not have to inline 100 lines of dict construction.
+The schema handed to Claude Code is intentionally simple and flat. The MCP
+exposure path is less tolerant of advanced JSON Schema constructs than our
+server-side validator, so this module avoids ``$defs``, ``$ref``, ``anyOf``,
+``allOf``, and conditional ``if/then`` rules. Deterministic business validation
+continues to happen in ``submission_validator.py`` and the domain models.
 """
 
 from __future__ import annotations
-
-from copy import deepcopy
 
 from agent_panel.control_plane.constants import (
     COORDINATOR_PROFILE_ID,
@@ -34,11 +33,45 @@ _ALLOWED_STATE_VALUES: list[str] = [
 _ROUTING_ACTION_VALUES: list[str] = [item.value for item in RoutingAction]
 
 
+def _base_properties() -> dict:
+    return {
+        "state": {
+            "type": "string",
+            "enum": list(_ALLOWED_STATE_VALUES),
+            "description": (
+                "Status of this wake request, not the whole task. Use completed after "
+                "producing the requested output or routing decision. Do not use in_progress."
+            ),
+        },
+        "summary": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Brief summary of what this wake request produced.",
+        },
+        "status_reason": {
+            "type": "string",
+            "description": "Optional reason when state is not completed.",
+        },
+        "artifacts": {
+            "type": "array",
+            "description": "Optional artifact records produced by this turn.",
+            "items": {
+                "type": "object",
+                "additionalProperties": True,
+            },
+        },
+    }
+
+
 class SubmissionSchemaBuilder:
     """Builds the role-specific ``submit_turn_result`` JSON Schema."""
 
-    def __init__(self, base_schema: dict):
-        self._base = base_schema
+    def __init__(self, base_schema: dict | None = None):
+        # ``base_schema`` is accepted for backwards-compatible construction, but
+        # deliberately not copied into the model-facing MCP schema. Pydantic's
+        # exported schema contains advanced constructs that can prevent Claude
+        # Code from exposing the runtime MCP tool at all.
+        self._base = base_schema or {}
 
     def build(self, profile_id: str, allowed_targets: list[str]) -> dict:
         if profile_id == COORDINATOR_PROFILE_ID:
@@ -53,89 +86,61 @@ class SubmissionSchemaBuilder:
         deterministically from these top-level fields and injects correlation
         metadata.
         """
-        schema = deepcopy(self._base)
-        properties = schema["properties"]
-        properties.pop("final", None)
-        properties.pop("outbound_message", None)
-        properties.pop("routing_hint", None)
-        properties.pop("routing_proposal", None)
-        properties["state"]["enum"] = list(_ALLOWED_STATE_VALUES)
-        required = list(dict.fromkeys(schema.setdefault("required", [])))
-        for hidden_field in ("outbound_message", "routing_hint", "routing_proposal"):
-            if hidden_field in required:
-                required.remove(hidden_field)
-
-        properties["routing_action"] = {
-            "type": "string",
-            "enum": _ROUTING_ACTION_VALUES,
-            "description": COORDINATOR_ROUTING_ACTION_DESCRIPTION,
-        }
-        properties["target_profile_id"] = {
-            "anyOf": [
-                {"type": "string", "enum": allowed_targets},
-                {"type": "null"},
-            ],
-            "description": (
-                "Only for routing_action=forward. Must be copied exactly from "
-                f"the registered profile_id list for this task: {allowed_targets}."
-            ),
-        }
-        properties["objective"] = {
-            "type": "string",
-            "minLength": 1,
-            "description": "Required for forward/reply. One concrete objective for the recipient.",
-        }
-        properties["forwarded_content"] = {
-            "type": "string",
-            "minLength": 1,
-            "description": "Required for forward/reply/ask_user. Complete content to deliver.",
-        }
-        properties["reason"] = {
-            "type": "string",
-            "minLength": 1,
-            "description": "Required. Brief deterministic reason for this routing decision.",
-        }
-        for field in ("routing_action", "reason"):
-            if field not in required:
-                required.append(field)
-        schema["required"] = required
-        schema["allOf"] = [
+        properties = _base_properties()
+        properties.update(
             {
-                "if": {"properties": {"routing_action": {"const": RoutingAction.FORWARD.value}}},
-                "then": {"required": ["target_profile_id", "objective", "forwarded_content"]},
-            },
-            {
-                "if": {"properties": {"routing_action": {"const": RoutingAction.REPLY.value}}},
-                "then": {"required": ["objective", "forwarded_content"]},
-            },
-            {
-                "if": {"properties": {"routing_action": {"const": RoutingAction.ASK_USER.value}}},
-                "then": {"required": ["forwarded_content"]},
-            },
-        ]
-        return schema
+                "routing_action": {
+                    "type": "string",
+                    "enum": _ROUTING_ACTION_VALUES,
+                    "description": COORDINATOR_ROUTING_ACTION_DESCRIPTION,
+                },
+                "target_profile_id": {
+                    "type": "string",
+                    "enum": list(allowed_targets),
+                    "description": (
+                        "Only for routing_action=forward. Copy exactly one profile_id "
+                        f"from the registered profile_id list for this task: {allowed_targets}. "
+                        "Omit this field for reply, ask_user, complete_task, or pause_task."
+                    ),
+                },
+                "objective": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Required for forward/reply. One concrete objective for the recipient.",
+                },
+                "forwarded_content": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Required for forward/reply/ask_user. Complete content to deliver.",
+                },
+                "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Required. Brief deterministic reason for this routing decision.",
+                },
+            }
+        )
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": properties,
+            "required": ["state", "summary", "routing_action", "reason"],
+        }
 
     def build_for_worker(self) -> dict:
         """Schema for a non-coordinator worker's ``submit_turn_result`` tool."""
-        schema = deepcopy(self._base)
-        properties = schema["properties"]
-        properties.pop("final", None)
-        properties["state"]["enum"] = list(_ALLOWED_STATE_VALUES)
-        required = list(dict.fromkeys(schema.setdefault("required", [])))
-        schema["required"] = required
-
+        properties = _base_properties()
         properties["outbound_message"] = {
             "type": "string",
             "minLength": 1,
             "description": WORKER_OUTBOUND_MESSAGE_DESCRIPTION,
         }
-        for hidden_field in ("routing_proposal", "routing_hint"):
-            properties.pop(hidden_field, None)
-            if hidden_field in required:
-                required.remove(hidden_field)
-        if "outbound_message" not in required:
-            required.append("outbound_message")
-        return schema
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": properties,
+            "required": ["state", "summary", "outbound_message"],
+        }
 
 
 __all__ = ["SubmissionSchemaBuilder"]

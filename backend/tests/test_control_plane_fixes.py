@@ -377,17 +377,21 @@ async def test_coordinator_tool_schema_uses_flat_routing_fields(session_factory)
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema).validate(forward_payload)
     target_schema = schema["properties"]["target_profile_id"]
-    assert target_schema["anyOf"][0]["enum"] == ["reviewer", "writer"]
+    assert target_schema["enum"] == ["reviewer", "writer"]
+    encoded_schema = json.dumps(schema)
+    assert "$defs" not in schema
+    assert "$ref" not in encoded_schema
+    assert '"anyOf"' not in encoded_schema
+    assert '"allOf"' not in encoded_schema
+    assert '"if"' not in encoded_schema
+    assert '"then"' not in encoded_schema
 
     missing_action_errors = list(Draft202012Validator(schema).iter_errors(missing_action_payload))
     assert missing_action_errors, "expected schema to reject missing routing_action"
 
-    missing_field_errors = list(
-        Draft202012Validator(schema).iter_errors(missing_forward_fields_payload)
-    )
-    assert missing_field_errors, (
-        "expected schema to reject forward without target/objective/content"
-    )
+    # Conditional forward requirements are intentionally enforced by the server-side
+    # validator. The MCP schema stays simple so Claude Code reliably exposes the tool.
+    Draft202012Validator(schema).validate(missing_forward_fields_payload)
 
 
 @pytest.mark.asyncio
@@ -419,9 +423,9 @@ async def test_coordinator_tool_schema_target_profile_id_uses_dynamic_group_memb
     target_schema = schema["properties"]["target_profile_id"]
     description = target_schema["description"]
 
-    assert target_schema["anyOf"][0]["enum"] == ["reviewer", "writer"]
-    assert "coordinator" not in target_schema["anyOf"][0]["enum"]
-    assert "user" not in target_schema["anyOf"][0]["enum"]
+    assert target_schema["enum"] == ["reviewer", "writer"]
+    assert "coordinator" not in target_schema["enum"]
+    assert "user" not in target_schema["enum"]
     assert "registered profile_id" in description
     assert "message_id" not in description
     assert "in_reply_to_message_id" not in description

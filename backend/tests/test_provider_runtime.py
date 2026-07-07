@@ -425,15 +425,37 @@ async def test_claude_provider_rebuilds_cached_client_when_runtime_tools_change(
         )
     ]
 
-    assert len(seen_options) == 2
-    assert disconnected == 1
+    runtime_tool_with_new_schema = RuntimeTool(
+        name="submit_turn_result",
+        description="Submit one authoritative result.",
+        input_schema={"type": "object", "properties": {"state": {"type": "string"}}},
+        handler=handler,
+    )
+    events_after_schema_change = [
+        event
+        async for event in provider.run_turn(
+            ref,
+            TurnRequest(
+                prompt="must submit after schema change",
+                runtime_tools=(runtime_tool_with_new_schema,),
+                execution_context=context,
+            ),
+        )
+    ]
+    assert len(seen_options) == 3
+    assert disconnected == 2
     assert "tools" not in seen_options[0]
     assert seen_options[1]["resume"] == ref.external_id
     assert "tools" not in seen_options[1]
     assert seen_options[1]["allowed_tools"] == ["mcp__editboard__submit_turn_result"]
     assert "disallowed_tools" not in seen_options[1]
     assert "editboard" in seen_options[1]["mcp_servers"]
+    assert seen_options[2]["resume"] == ref.external_id
+    assert seen_options[2]["allowed_tools"] == ["mcp__editboard__submit_turn_result"]
+    assert "tools" not in seen_options[2]
+    assert "disallowed_tools" not in seen_options[2]
     assert [event.type for event in events] == ["completed"]
+    assert [event.type for event in events_after_schema_change] == ["completed"]
 
 
 @pytest.mark.asyncio

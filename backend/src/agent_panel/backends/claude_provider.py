@@ -33,6 +33,22 @@ def _check_policy(policy: PermissionPolicy) -> None:
         raise ProviderError("unsupported_capability", f"Unsupported permission mode: {policy.mode}")
 
 
+def _runtime_tool_signature(runtime_tools: tuple[RuntimeTool, ...]) -> tuple[str, ...]:
+    """Return a stable SDK-client cache signature for runtime MCP tools."""
+    return tuple(
+        json.dumps(
+            {
+                "name": item.name,
+                "description": item.description,
+                "input_schema": item.input_schema,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        for item in runtime_tools
+    )
+
+
 class ClaudeCodeProvider:
     """Claude Agent SDK adapter with cached clients and in-process MCP tools."""
 
@@ -108,7 +124,7 @@ class ClaudeCodeProvider:
         new_session_id: str | None = None,
         runtime_tools: tuple[RuntimeTool, ...] = (),
     ):
-        tool_names = tuple(f"mcp__editboard__{item.name}" for item in runtime_tools)
+        tool_names = _runtime_tool_signature(runtime_tools)
         existing = self._clients.get(cache_key)
         if existing is not None:
             if self._client_tool_names.get(cache_key, ()) == tool_names:
