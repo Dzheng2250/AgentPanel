@@ -27,6 +27,15 @@ log = logging.getLogger(__name__)
 # Default Claude model when neither provider_options["model"] nor session metadata
 # carries one. Override at runtime via the EDITBOARD_DEFAULT_MODEL env var.
 DEFAULT_MODEL = os.getenv("EDITBOARD_DEFAULT_MODEL", "MiniMax-M3")
+VALID_CLAUDE_PERMISSION_MODES = {
+    "default",
+    "acceptEdits",
+    "plan",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+}
+PROTOCOL_TOOL_NAMES = {"submit_turn_result", "mcp__editboard__submit_turn_result"}
 
 
 def _now_iso() -> str:
@@ -36,6 +45,45 @@ def _now_iso() -> str:
 def _check_policy(policy: PermissionPolicy) -> None:
     if policy.mode != "provider_default":
         raise ProviderError("unsupported_capability", f"Unsupported permission mode: {policy.mode}")
+    mode = _policy_permission_mode(policy)
+    if mode is not None and mode not in VALID_CLAUDE_PERMISSION_MODES:
+        raise ProviderError("unsupported_capability", f"Unsupported Claude permission mode: {mode}")
+
+
+def _policy_permission_mode(policy: PermissionPolicy) -> str | None:
+    value = policy.provider_overrides.get("claude_code_permission_mode")
+    return str(value) if value else None
+
+
+def _execution_context_payload(request: TurnRequest) -> dict[str, Any]:
+    context = request.execution_context
+    if context is None:
+        return {}
+    return {
+        "task_id": context.task_id,
+        "agent_run_id": context.agent_run_id,
+        "wake_request_id": context.wake_request_id,
+        "session_binding_id": context.session_binding_id,
+        "profile_id": context.profile_id,
+        "state_version": context.state_version,
+    }
+
+
+def _permission_context_payload(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    data = getattr(value, "__dict__", None)
+    if isinstance(data, dict):
+        return {k: v for k, v in data.items() if _json_safe(v)}
+    return {"repr": repr(value)}
+
+
+def _json_safe(value: Any) -> bool:
+    try:
+        json.dumps(value, ensure_ascii=False)
+        return True
+    except TypeError:
+        return False
 
 
 def _runtime_tool_signature(runtime_tools: tuple[RuntimeTool, ...]) -> tuple[str, ...]:
@@ -63,6 +111,7 @@ class ClaudeCodeProvider:
         self._clients: dict[str, Any] = {}
         self._tool_scopes: dict[str, dict[str, Any]] = {}
         self._client_tool_names: dict[str, tuple[str, ...]] = {}
+        self._client_permission_modes: dict[str, str | None] = {}
         self._pending_titles: dict[str, tuple[str, str]] = {}
         self._titled_sessions: set[str] = set()
 
@@ -72,7 +121,7 @@ class ClaudeCodeProvider:
             resume=True,
             cancel=False,
             tool_events=True,
-            interactive_approval=False,
+            interactive_approval=True,
             usage_reporting=True,
             runtime_tools=True,
             session_titles=True,
@@ -88,7 +137,7 @@ class ClaudeCodeProvider:
 
     def _build_sdk_tools(self, runtime_tools: tuple[RuntimeTool, ...], scope: dict[str, Any]):
         if not runtime_tools:
-            return {}, []
+            return {}
         from claude_agent_sdk import create_sdk_mcp_server, tool
 
         wrapped = []
@@ -114,8 +163,7 @@ class ClaudeCodeProvider:
                 tool(runtime_tool.name, runtime_tool.description, runtime_tool.input_schema)(invoke)
             )
         server = create_sdk_mcp_server(name="editboard", version="1.0.0", tools=wrapped)
-        allowed = [f"mcp__editboard__{item.name}" for item in runtime_tools]
-        return {"editboard": server}, allowed
+        return {"editboard": server}
 
     async def _get_or_create_client(
         self,
@@ -128,26 +176,76 @@ class ClaudeCodeProvider:
         resume_sid: str | None = None,
         new_session_id: str | None = None,
         runtime_tools: tuple[RuntimeTool, ...] = (),
+        permission_policy: PermissionPolicy | None = None,
     ):
+        policy = permission_policy or PermissionPolicy()
+        _check_policy(policy)
+        permission_mode = _policy_permission_mode(policy)
         tool_names = _runtime_tool_signature(runtime_tools)
         existing = self._clients.get(cache_key)
         if existing is not None:
             if self._client_tool_names.get(cache_key, ()) == tool_names:
-                return existing
+                if self._client_permission_modes.get(cache_key) != permission_mode:
+                    set_mode = getattr(existing, "set_permission_mode", None)
+                    if set_mode is None:
+                        with contextlib.suppress(Exception):
+                            await existing.disconnect()
+                        self._clients.pop(cache_key, None)
+                        self._tool_scopes.pop(cache_key, None)
+                        self._client_tool_names.pop(cache_key, None)
+                        self._client_permission_modes.pop(cache_key, None)
+                    else:
+                        await set_mode(permission_mode)
+                        self._client_permission_modes[cache_key] = permission_mode
+                        return existing
+                else:
+                    return existing
             with contextlib.suppress(Exception):
                 await existing.disconnect()
             self._clients.pop(cache_key, None)
             self._tool_scopes.pop(cache_key, None)
             self._client_tool_names.pop(cache_key, None)
+            self._client_permission_modes.pop(cache_key, None)
 
-        from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+        from claude_agent_sdk import (
+            ClaudeAgentOptions,
+            ClaudeSDKClient,
+            PermissionResultAllow,
+            PermissionResultDeny,
+        )
 
         scope: dict[str, Any] = {
             "context": None,
             "tools": {item.name: item for item in runtime_tools},
             "submissions": [],
+            "approval_handler": None,
+            "execution_context": {},
         }
-        mcp_servers, allowed_tools = self._build_sdk_tools(runtime_tools, scope)
+
+        async def can_use_tool(tool_name, tool_input, permission_context):
+            if tool_name in PROTOCOL_TOOL_NAMES or str(tool_name).endswith("__submit_turn_result"):
+                return PermissionResultAllow()
+            handler = scope.get("approval_handler")
+            if handler is None:
+                return PermissionResultDeny(
+                    message="Agent Panel approval handler is not available for this turn."
+                )
+            decision = await handler(
+                {
+                    "provider": self.name,
+                    "tool_name": tool_name,
+                    "tool_input": tool_input or {},
+                    "tool_use_id": getattr(permission_context, "tool_use_id", None)
+                    or str(uuid.uuid4()),
+                    "permission_context": _permission_context_payload(permission_context),
+                    "execution_context": scope.get("execution_context") or {},
+                }
+            )
+            if (decision or {}).get("decision") == "allow":
+                return PermissionResultAllow()
+            return PermissionResultDeny(message=(decision or {}).get("reason") or "Tool use denied")
+
+        mcp_servers = self._build_sdk_tools(runtime_tools, scope)
         options_kwargs: dict[str, Any] = {
             "cwd": cwd,
             "model": model,
@@ -156,7 +254,9 @@ class ClaudeCodeProvider:
         }
         if mcp_servers:
             options_kwargs["mcp_servers"] = mcp_servers
-            options_kwargs["allowed_tools"] = allowed_tools
+        if permission_mode:
+            options_kwargs["permission_mode"] = permission_mode
+        options_kwargs["can_use_tool"] = can_use_tool
         if resume_sid:
             options_kwargs["resume"] = resume_sid
         elif new_session_id:
@@ -166,18 +266,22 @@ class ClaudeCodeProvider:
         self._clients[cache_key] = client
         self._tool_scopes[cache_key] = scope
         self._client_tool_names[cache_key] = tool_names
+        self._client_permission_modes[cache_key] = permission_mode
         return client
 
     def _rekey(self, old_key: str, new_key: str) -> None:
         client = self._clients.pop(old_key, None)
         scope = self._tool_scopes.pop(old_key, None)
         tool_names = self._client_tool_names.pop(old_key, None)
+        permission_mode = self._client_permission_modes.pop(old_key, None)
         if client is not None:
             self._clients[new_key] = client
         if scope is not None:
             self._tool_scopes[new_key] = scope
         if tool_names is not None:
             self._client_tool_names[new_key] = tool_names
+        if permission_mode is not None:
+            self._client_permission_modes[new_key] = permission_mode
 
     def _try_rename_session(self, session_id: str, title: str, cwd: str) -> bool:
         """Write a Claude transcript title; defer when the transcript does not exist yet."""
@@ -220,6 +324,7 @@ class ClaudeCodeProvider:
             system_prompt=system_prompt,
             new_session_id=session_id,
             runtime_tools=request.runtime_tools,
+            permission_policy=request.permission_policy,
         )
         if request.session_title:
             self._try_rename_session(session_id, request.session_title, request.cwd)
@@ -286,11 +391,16 @@ class ClaudeCodeProvider:
             system_prompt=None,
             resume_sid=session.external_id,
             runtime_tools=request.runtime_tools,
+            permission_policy=request.permission_policy,
         )
         scope = self._tool_scopes[session.external_id]
         scope["context"] = request.execution_context
         scope["tools"] = {item.name: item for item in request.runtime_tools}
         scope["submissions"] = []
+        scope["approval_handler"] = request.permission_policy.provider_overrides.get(
+            "tool_approval_handler"
+        )
+        scope["execution_context"] = _execution_context_payload(request)
         emitted_submissions = 0
         try:
             await client.query(request.prompt)
@@ -354,6 +464,8 @@ class ClaudeCodeProvider:
         finally:
             scope["context"] = None
             scope["tools"] = {}
+            scope["approval_handler"] = None
+            scope["execution_context"] = {}
 
     async def cancel_turn(self, session: ProviderSessionRef) -> None:
         raise ProviderError(
@@ -364,6 +476,7 @@ class ClaudeCodeProvider:
         client = self._clients.pop(session.external_id, None)
         self._tool_scopes.pop(session.external_id, None)
         self._client_tool_names.pop(session.external_id, None)
+        self._client_permission_modes.pop(session.external_id, None)
         self._pending_titles.pop(session.external_id, None)
         self._titled_sessions.discard(session.external_id)
         if client is not None:
@@ -377,6 +490,7 @@ class ClaudeCodeProvider:
             self._clients.pop(key, None)
             self._tool_scopes.pop(key, None)
             self._client_tool_names.pop(key, None)
+            self._client_permission_modes.pop(key, None)
             self._pending_titles.pop(key, None)
             self._titled_sessions.discard(key)
 

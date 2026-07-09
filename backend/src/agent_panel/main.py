@@ -94,6 +94,7 @@ async def lifespan(app: FastAPI):
     tasks_api.set_control_plane(control_plane)
     messages_api.set_router(message_router, control_plane)
     control_plane_api.set_service(control_plane)
+    control_plane_api.set_approval_service(dispatcher.approvals)
     health_api.set_deps(agent_mgr, lock)
     await dispatcher.start()
 

@@ -69,6 +69,7 @@ class WakeRequestState(StrEnum):
     DEAD_LETTER = "dead_letter"
     COMPLETED = "completed"
     CANCELED = "canceled"
+    APPROVAL_REQUIRED = "approval_required"
 
 
 class BindingState(StrEnum):
@@ -137,6 +138,23 @@ class ToolValidationErrorCode(StrEnum):
     COORDINATOR_ROUTING_PROPOSAL_OBJECT_REQUIRED = "coordinator_routing_proposal_object_required"
     WORKER_ROUTING_PROPOSAL_FORBIDDEN = "worker_routing_proposal_forbidden"
     WAKE_REQUEST_NOT_RUNNING = "wake_request_not_running"
+
+
+class ToolApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+    CANCELED = "canceled"
+
+
+class ClaudePermissionMode(StrEnum):
+    DEFAULT = "default"
+    ACCEPT_EDITS = "acceptEdits"
+    PLAN = "plan"
+    AUTO = "auto"
+    DONT_ASK = "dontAsk"
+    BYPASS_PERMISSIONS = "bypassPermissions"
 
 
 # --- Workflow event types -----------------------------------------------------

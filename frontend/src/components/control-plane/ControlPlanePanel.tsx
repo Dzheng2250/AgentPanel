@@ -1,11 +1,34 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../lib/api';
-import type { AgentRunView, ControlPlaneView, WakeRequestView } from '../../types';
+import { useAgentStore } from '../../stores/useAgentStore';
+import type {
+  AgentRunView,
+  ClaudePermissionMode,
+  ControlPlaneView,
+  ToolApprovalRequestView,
+  WakeRequestView,
+} from '../../types';
+
+const PERMISSION_MODES: Array<{ value: ClaudePermissionMode; label: string }> = [
+  { value: 'default', label: 'Manual' },
+  { value: 'acceptEdits', label: 'Edit automatically' },
+  { value: 'plan', label: 'Plan' },
+  { value: 'auto', label: 'Auto' },
+  { value: 'dontAsk', label: "Don't ask" },
+  { value: 'bypassPermissions', label: 'Bypass permissions' },
+];
 
 export function ControlPlanePanel({ taskId }: { taskId: string }) {
+  const { profiles, fetchProfiles } = useAgentStore();
   const [view, setView] = useState<ControlPlaneView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reply, setReply] = useState<Record<string, string>>({});
+  const [approvalReason, setApprovalReason] = useState<Record<string, string>>({});
+
+  const profileName = useCallback((id: string) => {
+    const profile = profiles.find(item => item.id === id);
+    return profile ? `${profile.display_name} (${profile.id})` : id;
+  }, [profiles]);
 
   const refresh = useCallback(async () => {
     try {
@@ -15,6 +38,10 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
       setError(cause.message);
     }
   }, [taskId]);
+
+  useEffect(() => {
+    fetchProfiles();
+  }, [fetchProfiles]);
 
   useEffect(() => {
     refresh();
@@ -41,6 +68,27 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
     }
   };
 
+  const updateMode = async (profileId: string, mode: ClaudePermissionMode) => {
+    try {
+      await api.updateAgentPermission(taskId, profileId, mode);
+      await refresh();
+    } catch (cause: any) {
+      alert(`更新权限模式失败: ${cause.message}`);
+    }
+  };
+
+  const decideApproval = async (approval: ToolApprovalRequestView, approved: boolean) => {
+    try {
+      const reason = approvalReason[approval.id] || '';
+      if (approved) await api.approveToolApproval(approval.id, reason);
+      else await api.denyToolApproval(approval.id, reason);
+      setApprovalReason(current => ({ ...current, [approval.id]: '' }));
+      await refresh();
+    } catch (cause: any) {
+      alert(`审批失败: ${cause.message}`);
+    }
+  };
+
   const sendInput = async (run: AgentRunView) => {
     const content = reply[run.id]?.trim();
     if (!content) return;
@@ -56,6 +104,8 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
   if (error) return <div className="text-red-400 text-sm">{error}</div>;
   if (!view) return <div className="text-slate-500 text-sm">加载控制面...</div>;
 
+  const pendingApprovals = view.tool_approvals.filter(item => item.status === 'pending');
+
   return (
     <div className="space-y-4 text-xs">
       <section className="card">
@@ -66,6 +116,70 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
           <span>版本：{view.workflow.state_version}</span>
           <span>进展：{new Date(view.workflow.last_progress_at).toLocaleString()}</span>
         </div>
+      </section>
+
+      <section>
+        <h3 className="mb-2 font-semibold text-slate-300">角色权限</h3>
+        <div className="space-y-2">
+          {view.task_agent_permissions.map(permission => (
+            <div key={permission.id} className="card">
+              <div className="mb-2 text-slate-200">{profileName(permission.profile_id)}</div>
+              <select
+                className="input text-xs"
+                value={permission.permission_mode}
+                onChange={event => updateMode(
+                  permission.profile_id,
+                  event.target.value as ClaudePermissionMode,
+                )}
+              >
+                {PERMISSION_MODES.map(mode => (
+                  <option key={mode.value} value={mode.value}>{mode.label}</option>
+                ))}
+              </select>
+              <div className="mt-1 text-slate-600">provider: {permission.provider}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section>
+        <h3 className="mb-2 font-semibold text-slate-300">待审批工具调用</h3>
+        {pendingApprovals.length === 0 ? (
+          <div className="card text-slate-500">暂无待审批工具调用</div>
+        ) : (
+          <div className="space-y-2">
+            {pendingApprovals.map(approval => (
+              <div key={approval.id} className="card border-yellow-700/60">
+                <div className="flex justify-between gap-2">
+                  <span className="font-medium text-slate-100">{profileName(approval.profile_id)}</span>
+                  <span className="text-yellow-300">pending</span>
+                </div>
+                <div className="mt-1 text-slate-300">工具：{approval.tool_name}</div>
+                <div className="mt-1 text-slate-500">WakeRequest: {approval.wake_request_id.slice(0, 8)}</div>
+                <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-slate-950 p-2 text-slate-400">
+                  {JSON.stringify(approval.tool_input, null, 2)}
+                </pre>
+                <input
+                  className="input mt-2 text-xs"
+                  value={approvalReason[approval.id] || ''}
+                  onChange={event => setApprovalReason(current => ({
+                    ...current,
+                    [approval.id]: event.target.value,
+                  }))}
+                  placeholder="审批原因（可选）"
+                />
+                <div className="mt-2 flex gap-2">
+                  <button className="btn btn-primary text-xs" onClick={() => decideApproval(approval, true)}>
+                    允许
+                  </button>
+                  <button className="btn btn-ghost text-xs" onClick={() => decideApproval(approval, false)}>
+                    拒绝
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       <section>
@@ -93,7 +207,7 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
           {view.agent_runs.map(run => (
             <div key={run.id} className="card">
               <div className="flex justify-between">
-                <span className="font-medium text-slate-200">{run.profile_id}</span>
+                <span className="font-medium text-slate-200">{profileName(run.profile_id)}</span>
                 <span className="text-blue-300">{run.state}</span>
               </div>
               <div className="mt-1 text-slate-400">{run.objective}</div>

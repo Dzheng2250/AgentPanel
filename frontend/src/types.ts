@@ -11,6 +11,8 @@ export type MessageType =
 export type Verdict = 'approve' | 'request_changes' | 'comment' | 'block';
 export type Severity = 'low' | 'normal' | 'high' | 'block';
 export type Backend = 'claude-code' | 'codex' | 'opencode';
+export type ClaudePermissionMode =
+  | 'default' | 'acceptEdits' | 'plan' | 'auto' | 'dontAsk' | 'bypassPermissions';
 export type AgentRole = 'user' | 'facilitator' | 'planner' | 'writer' | 'reviewer' | 'custom';
 
 export interface Task {
@@ -110,6 +112,32 @@ export interface HealthInfo {
   claude_exe_count: number;
   total_cost_usd: number;
 }
+export interface TaskAgentPermission {
+  id: string;
+  task_id: string;
+  profile_id: string;
+  provider: string;
+  permission_mode: ClaudePermissionMode;
+  updated_at: string;
+}
+
+export interface ToolApprovalRequestView {
+  id: string;
+  task_id: string;
+  wake_request_id: string;
+  agent_run_id: string;
+  session_binding_id: string;
+  profile_id: string;
+  provider: string;
+  tool_name: string;
+  tool_input: Record<string, any>;
+  tool_use_id: string;
+  permission_context: Record<string, any>;
+  status: string;
+  decision_reason?: string;
+  created_at: string;
+  decided_at?: string;
+}
 export interface AgentRunView {
   id: string;
   profile_id: string;
@@ -162,6 +190,8 @@ export interface ControlPlaneView {
     state_version: number; last_progress_at: string;
   };
   session_bindings: Array<Record<string, any>>;
+  task_agent_permissions: TaskAgentPermission[];
+  tool_approvals: ToolApprovalRequestView[];
   agent_runs: AgentRunView[];
   wake_requests: WakeRequestView[];
   outputs: Array<{

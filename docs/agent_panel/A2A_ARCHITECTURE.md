@@ -43,22 +43,56 @@
 
 ## 4. 一图概览：控制原理（简化）
 
-> 给"30 秒想明白这玩意怎么控"的人。完整组件图见 [§5 总体架构](#5-总体架构)。
+> 先把它理解成“Control Plane 拿着遥控器，逐个叫醒黑盒 Agent 干活；Agent 只交回执，不自己调度别人”。完整组件图见 [§5 总体架构](#5-总体架构)。
 
 ```mermaid
-flowchart TB
-    L0["L0 · User & Frontend<br/>user message / 视图"]
-    L1["L1 · API & WebSocket<br/>FastAPI 路由"]
-    L2["L2 · Control Plane（本项目核心）<br/>Service · Dispatcher · decide_next()<br/>唯一权威路由枢纽"]
-    L3["L3 · Database<br/>PanelTask / AgentRun / WakeRequest /<br/>SessionBinding / SessionOutput /<br/>DispatchDecision / WorkflowEvent"]
-    L4["L4 · Provider Session（黑盒）<br/>Claude Code · Codex · 其他"]
+flowchart LR
+    User["👤 用户 / 前端<br/>提出任务、补充信息、审批工具"]
 
-    L0 -->|user message| L1
-    L1 -->|submit_result / route_user_message| L2
-    L2 <-->|读 / 写权威状态| L3
-    L2 <-->|WakeRequest + submit_turn_result + JSON-Schema| L4
-    L2 -->|next wake / ask_user| L1
+    CP["🎛️ Control Plane<br/><b>唯一遥控器</b><br/>决定：叫醒谁、说什么、是否等待"]
+
+    Coord["🧭 Coordinator Session<br/>语义路由员<br/>判断下一步该找谁"]
+
+    Agent["🤖 角色 Session<br/>黑盒执行者<br/>只完成本轮请求"]
+
+    DB[("📒 数据库账本<br/>任务状态 / WakeRequest / 输出 / 审批")]
+
+    User -->|用户消息| CP
+    CP -->|记录事实| DB
+    CP -->|① 需要判断路线| Coord
+    Coord -->|② 提交路由回执| CP
+    CP -->|③ 唤醒目标角色| Agent
+    Agent -->|④ 提交工作回执| CP
+    CP -->|更新状态、决定下一轮| DB
+    CP -->|需要补充 / 审批 / 展示进度| User
+
+    classDef user fill:#ecfeff,stroke:#06b6d4,color:#164e63;
+    classDef control fill:#eef2ff,stroke:#6366f1,color:#312e81;
+    classDef session fill:#fff7ed,stroke:#f97316,color:#7c2d12;
+    classDef db fill:#f8fafc,stroke:#64748b,color:#334155;
+    class User user;
+    class CP control;
+    class Coord,Agent session;
+    class DB db;
 ```
+
+最小心智模型：
+
+1. **Control Plane 是唯一遥控器**：用户、Coordinator、普通角色都不能直接唤醒其它角色。
+2. **Coordinator 只决定路线**：它提交“下一步找谁、转发什么内容、为什么”的路由回执。
+3. **普通角色只完成本轮请求**：它提交工作回执；结果先回 Control Plane，不直接发给另一个角色。
+4. **数据库是账本**：每次唤醒、审批、结果和错误都先落库，所以服务重启后可以恢复。
+
+核心状态只需要先记这 4 个：
+
+| 状态 | 白话含义 |
+|---|---|
+| `pending` | 已经决定要叫醒某个 session，但还没投递 |
+| `running` | session 已被叫醒，正在执行本轮请求 |
+| `approval_required` / `input_required` | 暂停，等用户审批工具或补充信息 |
+| `completed` / `failed` / `paused` | 本轮或任务已经结束，不再自动往下跑 |
+
+这张简图刻意不展示 API、Dispatcher、Context Builder、Provider Adapter 等内部部件；那些属于实现细节，放在下面的总体架构图里。
 
 **5 条硬控制约束**（L2 强制）：
 
@@ -70,122 +104,210 @@ flowchart TB
 
 ## 5. 总体架构
 
+§5 只回答“系统由哪几块组成、谁依赖谁”。不要在这张图里表达所有状态流转；状态流转放到后面的 WakeRequest 状态机。
+
 ```mermaid
 flowchart TB
-    User[用户 / Frontend] -->|Command| API[Command API]
-    API --> Gateway[Command / Protocol Gateway]
-    Provider[Claude Code / Codex Session] --> Adapter[Session Adapter]
-    Adapter -->|Final output| Gateway
+    UI["前端 / API<br/>用户入口、审批、状态展示"]
+    DB[("数据库账本<br/>权威事实与恢复依据")]
 
-    subgraph Persistence[持久化事实层]
-        Ledger[(Workflow Event Ledger)]
-        Projection[(Workflow Projection)]
-        History[(AgentRun History)]
-        Outbox[(WakeRequest Outbox)]
+    subgraph CP["Control Plane"]
+        Intake["Command / Result Intake<br/>接收用户命令、Agent 回执、审批结果"]
+        Guard["Guard + Policy<br/>校验状态、目标、权限、重复提交"]
+        Context["Context Builder<br/>生成最小上下文与提交协议"]
+        Mailbox["WakeRequest Mailbox<br/>pending / leased / running / retry_pending"]
+        Dispatch["Dispatcher + Reconciler<br/>lease、投递、超时恢复"]
+
+        Intake --> Guard --> Context --> Mailbox --> Dispatch
+        Dispatch -.恢复事件.-> Intake
     end
 
-    Gateway --> Ledger
-    Ledger --> Projector[State Projector]
-    Projector --> Projection
-
-    subgraph ControlPlane[A2A Control Plane]
-        Reconciler[Reconciliation Engine]
-        Decision[Decision Engine]
-        Coordinator[Coordinator Bridge]
-        Policy[Policy Validator]
-        Planner[Dispatch Planner]
-        Compiler[Context Compiler]
+    subgraph Runtime["Provider Runtime"]
+        SessionRuntime["AgentRuntimeService<br/>SessionBinding → ProviderSessionRef"]
+        Adapter["ClaudeCodeProvider<br/>SDK 调用、MCP 注入、事件转换"]
+        SessionRuntime --> Adapter
     end
 
-    Projection --> Reconciler
-    Ledger --> Reconciler
-    Reconciler --> Decision
-    Decision -->|语义不明确| Coordinator
-    Coordinator --> Policy
-    Decision -->|确定性动作| Policy
-    Policy --> Planner
-    Planner --> Compiler
-    Compiler --> Outbox
+    subgraph Sessions["Agent Sessions"]
+        Coord["Coordinator<br/>语义路由 / RoutingProposal"]
+        Roles["普通角色池<br/>执行任务 / 工作回执"]
+    end
 
-    Outbox --> Dispatcher[Dispatcher]
-    Dispatcher --> Adapter
-    Dispatcher --> Ledger
+    UI -->|用户消息 / 审批 / 权限设置| Intake
+    Intake -->|状态快照 / 等待用户| UI
 
-    External[Future External A2A Adapter] -.未来边界.-> Gateway
+    Intake <--> DB
+    Guard <--> DB
+    Mailbox <--> DB
+    Dispatch <--> DB
+    SessionRuntime <--> DB
+
+    Dispatch -->|WakeRequest| SessionRuntime
+    Adapter -->|唤醒协调者| Coord
+    Adapter -->|唤醒被选中的普通角色| Roles
+    Coord -->|RoutingProposal| Adapter
+    Roles -->|outbound_message / 工作回执| Adapter
+    Adapter -->|RuntimeEvent / submit_turn_result / tool approval| Intake
+
+    classDef ui fill:#ecfeff,stroke:#06b6d4,color:#164e63;
+    classDef cp fill:#eef2ff,stroke:#6366f1,color:#312e81;
+    classDef runtime fill:#f0fdf4,stroke:#22c55e,color:#14532d;
+    classDef agent fill:#fff7ed,stroke:#f97316,color:#7c2d12;
+    classDef db fill:#f8fafc,stroke:#64748b,color:#334155;
+    class UI ui;
+    class Intake,Guard,Context,Mailbox,Dispatch cp;
+    class SessionRuntime,Adapter runtime;
+    class Coord,Roles agent;
+    class DB db;
 ```
 
-图中 Event Ledger、AgentRun History 和 Outbox 是恢复依据；WebSocket 与流式输出不参与恢复。
+读图规则：
+
+- **Coordinator 是路由脑**：它决定下一步应该交给哪个普通角色，以及转发什么业务内容。
+- **Control Plane 是控制壳**：它接收输入、校验 Proposal、构造上下文、创建 WakeRequest、投递和恢复。
+- **Provider Runtime 是连接器**：它负责 session 创建/恢复、Claude SDK 调用、MCP 注入和事件转换，不做语义路由。
+- **普通角色池是执行者**：一次只接收 Control Plane 投递的一轮请求，结果回到 Control Plane，不直接找其它角色。
+- **数据库是权威事实源**：保存消息、请求、session 绑定、输出、审批和决策；用于重启恢复和审计。
+
+组件说明：
+
+| 组件 | 负责 | 不负责 |
+|---|---|---|
+| Command / Result Intake | 接收用户命令、Agent 回执、工具审批结果，统一进入控制面 | 判断下一步找谁 |
+| Guard + Policy | 校验状态版本、目标角色、权限、重复提交、终态、任务组成员 | 生成自然语言路由判断 |
+| Context Builder | 为目标 session 生成最小上下文、角色目录和提交协议 | 塞入完整历史或内部元数据 |
+| WakeRequest Mailbox | 持久化待投递请求及 `pending/leased/running/retry_pending` 状态 | 直接调用 Provider |
+| Dispatcher + Reconciler | lease、投递、超时恢复、重启恢复 | 语义路由 |
+| AgentRuntimeService | 维护 `SessionBinding`，创建/恢复 Provider session | 修改任务状态 |
+| ClaudeCodeProvider | 调 Claude Code SDK，注入 EditBoard MCP，转换 RuntimeEvent | 解释业务目标 |
+| Coordinator | 语义路由，输出 `RoutingProposal` | 修改任务状态、直接唤醒角色 |
+| 普通角色池 | 执行本轮业务请求，输出工作回执 | 选择下一角色、直接转发消息 |
+| 数据库账本 | 记录权威事实，支持恢复与审计 | 业务决策 |
+
+### 5.1 WakeRequest 状态机
+
+`WakeRequest` 是“某个 AgentRun 的一次投递”。它不是业务任务，也不是聊天消息。状态机按三条路径看：正常路径、人工暂停路径、故障恢复路径。
+
+```mermaid
+flowchart LR
+    Start([创建]) --> Pending["pending<br/>已入队，未投递"]
+    Pending -->|Dispatcher 获取 lease| Leased["leased<br/>已抢占，准备调用 Provider"]
+    Leased -->|Provider turn 开始| Running["running<br/>Session 正在执行"]
+    Running -->|有效 submit_turn_result| Completed["completed<br/>本次投递完成"]
+
+    Running -->|Claude 请求工具审批| Approval["approval_required<br/>等待用户审批"]
+    Approval -->|批准，callback 仍存在| Running
+    Approval -->|批准，但 callback 丢失| Retry["retry_pending<br/>等待重新派发"]
+    Approval -->|拒绝且无替代方案| Failed["failed<br/>本次投递失败"]
+
+    Leased -->|进程崩溃 / lease 超时| Retry
+    Running -->|Provider 中断 / lease 超时| Retry
+    Retry -->|Reconciler 恢复| Pending
+
+    Running -->|协议修复仍失败| Dead["dead_letter<br/>需要人工处置"]
+    Failed --> Dead
+
+    Pending -->|用户取消| Canceled["canceled<br/>用户取消"]
+    Leased -->|用户取消| Canceled
+    Retry -->|用户取消| Canceled
+
+    Completed --> End([终态])
+    Dead --> End
+    Canceled --> End
+
+    classDef normal fill:#ecfeff,stroke:#06b6d4,color:#164e63;
+    classDef running fill:#eef2ff,stroke:#6366f1,color:#312e81;
+    classDef wait fill:#fff7ed,stroke:#f97316,color:#7c2d12;
+    classDef bad fill:#fef2f2,stroke:#ef4444,color:#7f1d1d;
+    classDef done fill:#f0fdf4,stroke:#22c55e,color:#14532d;
+    class Pending,Leased normal;
+    class Running running;
+    class Approval,Retry wait;
+    class Failed,Dead bad;
+    class Completed,Canceled,End done;
+```
+
+状态解释：
+
+| 状态 | 含义 | 谁处理 |
+|---|---|---|
+| `pending` | 已决定要投递，但还没交给 Provider | Dispatcher 可领取 |
+| `leased` | Dispatcher 已领取，正在准备调用 Provider | Dispatcher 持有 lease |
+| `running` | Provider turn 正在执行 | Dispatcher 等待结果或事件 |
+| `approval_required` | Provider 请求工具审批，自动调度暂停 | 前端用户审批，结果落库 |
+| `retry_pending` | 运行中断或 callback 丢失，需要恢复派发 | Reconciler 重新排队 |
+| `completed` | 收到有效结构化回执，本次投递完成 | Control Plane 推进下一步 |
+| `failed` | 本次投递失败，但仍可被上层策略处理 | Control Plane / Coordinator 处理 |
+| `dead_letter` | 自动修复失败或超过恢复上限 | 人工处置 |
+| `canceled` | 用户取消本次投递 | 不再自动执行 |
+
+关键约束：
+
+- `pending` 和 `retry_pending` 是恢复入口，不能长期无人处理。
+- `leased` 和 `running` 必须有 lease deadline，否则服务崩溃后会卡死。
+- `approval_required` 不是失败；审批 callback 丢失时必须转为 `retry_pending`。
+- `completed`、`dead_letter`、`canceled` 是终态，重复输出不能再次推进。
 
 ## 6. 四层协作模型
 
-### 5.1 Panel Orchestration Context
+### 6.1 Workflow 生命周期
 
-PanelTask 保存全局目标、阶段、成功标准、WorkItem、决策和等待原因。它类似官方 A2A `contextId` 的作用，但包含 Agent Panel 自有的编排状态。
+旧版文档里的 `Aligning → Planning → Executing → Verifying` 更像软件开发流水线，不适合当前“任意角色组 + Coordinator 路由”的通用 A2A。当前实现应按 `WorkflowState` 理解：
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Created
-    Created --> Aligning
-    Aligning --> Planning
-    Planning --> Executing
-    Executing --> Verifying
-    Verifying --> Completed
-
-    Aligning --> WaitingUser
-    Planning --> WaitingUser
-    Executing --> WaitingUser
-    Verifying --> WaitingUser
-    WaitingUser --> Aligning
-    WaitingUser --> Planning
-    WaitingUser --> Executing
-    WaitingUser --> Verifying
-
-    Created --> Cancelled
-    Aligning --> Cancelled
-    Planning --> Cancelled
-    Executing --> Cancelled
-    Verifying --> Cancelled
-
-    Aligning --> Failed
-    Planning --> Failed
-    Executing --> Failed
-    Verifying --> Failed
+    [*] --> active: 任务创建
+    active --> routing: 正在等待 Coordinator 或路由决策
+    routing --> active: 已派发给目标角色
+    active --> paused: 用户暂停 / 需要人工处置
+    routing --> paused: 路由失败 / 无有效 Proposal
+    paused --> active: 用户继续 / retry / replay
+    active --> completed: Coordinator 提议完成且校验通过
+    routing --> completed: 无待处理请求且任务完成
+    active --> failed: 不可恢复错误
+    routing --> failed: 重试耗尽
+    active --> canceled: 用户取消
+    paused --> canceled: 用户取消
+    completed --> [*]
+    failed --> [*]
+    canceled --> [*]
 ```
 
-### 5.2 AgentRun 生命周期
+### 6.2 AgentRun 生命周期
 
-AgentRun 借鉴官方 A2A TaskState，区分中断态与终态：
+`AgentRun` 表示某个角色承担的一次有状态目标，不等于 Provider session。Provider session 可被同一任务同一角色复用，AgentRun 可以结束后再创建新的 Run。
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Submitted
-    Submitted --> Working
-    Working --> InputRequired
-    Working --> AuthRequired
-    InputRequired --> Working: 用户补充输入
-    AuthRequired --> Working: 完成认证
-    Working --> Completed
-    Working --> Failed
-    Working --> Canceled
-    Working --> Rejected
+    [*] --> working: 创建 AgentRun
+    working --> input_required: Agent 请求用户补充
+    working --> auth_required: Agent 请求认证或权限
+    input_required --> working: 用户补充后继续
+    auth_required --> working: 认证或审批完成后继续
+    working --> completed: 有效结果已提交
+    working --> failed: 执行失败或协议修复失败
+    working --> rejected: Control Plane 拒绝非法结果
+    completed --> [*]
+    failed --> [*]
+    rejected --> [*]
 ```
 
 - 中断态：`input_required`, `auth_required`
-- 终态：`completed`, `failed`, `canceled`, `rejected`
-- `blocked` 是 Workflow Event 或状态原因，不是 AgentRun 状态。
-- `no_action` 仅属于 DispatchDecision。
+- 运行态：`working`
+- 终态：`completed`, `failed`, `rejected`
+- `in_progress` 只作为旧协议兼容别名，不应出现在新图和新 Prompt 里。
 
-### 5.3 Session Transport
+### 6.3 Session Transport
 
 SessionBinding 负责 Provider session 的创建、恢复、消息投递、流式展示、最终结果、interrupt 和 shutdown。它不更新 Workflow，也不决定下一个角色。
 
-### 5.4 Future External A2A Adapter
+### 6.4 Future External A2A Adapter
 
 未来 Adapter 负责官方 A2A AgentCard、Task、Message、Part、Artifact 与内部模型的转换。PanelTask 不得直接序列化成官方 Task；通常由一个 AgentRun 映射为一个外部 A2A Task。
 
 ## 7. 核心组件
 
-### 6.1 Agent Directory
+### 7.1 Agent Directory
 
 `AgentDescriptor` 是本地能力描述，借鉴 AgentCard：
 
@@ -198,7 +320,7 @@ SessionBinding 负责 Provider session 的创建、恢复、消息投递、流�
 
 Descriptor 用于本地选择，不作为官方 AgentCard 发布。
 
-### 6.2 Protocol Gateway
+### 7.2 Protocol Gateway
 
 Gateway 保存原始输出，提取唯一控制块，校验：
 
@@ -212,7 +334,7 @@ Gateway 保存原始输出，提取唯一控制块，校验：
 
 合法输出投影成 AgentRun 状态、Message、Artifact 和 Workflow Event。解析失败产生 `protocol.invalid`，不使用其他 LLM猜测字段。
 
-### 6.3 Event Ledger 与 AgentRun History
+### 7.3 Event Ledger 与 AgentRun History
 
 可靠事实包括：
 
@@ -225,38 +347,39 @@ Gateway 保存原始输出，提取唯一控制块，校验：
 
 流式 `stream.delta` 只用于 UI，可以丢失。关键状态和产物必须能通过数据库重新读取。
 
-### 6.4 Reconciliation Engine
+### 7.4 Reconciliation Engine
 
 Reconciler 比较期望与实际状态：
 
 ```text
-期望：AgentRun 已 submitted，应由 frontend-impl 执行
-实际：SessionBinding sleeping，且没有 pending/running WakeRequest
-差异：创建一次 WakeRequest
+期望：WakeRequest 处于 pending，应投递给 frontend-impl
+实际：SessionBinding 空闲，但请求长期未进入 running
+差异：将请求恢复为 retry_pending 或重新排入 pending
 ```
 
 它由新事件、周期扫描和启动恢复触发，只生成 DispatchPlan 或修复事件。
 
-### 6.5 Decision Engine
+### 7.5 Decision Engine
 
 固定优先级：
 
 1. 重复/过期输入；
-2. PanelTask 或 AgentRun 终态；
-3. 协议修复；
-4. `input_required/auth_required`；
-5. 失败、超时与有限重试；
-6. Join Barrier；
-7. 明确合法 handoff；
-8. 固定 Workflow 规则；
-9. Coordinator；
-10. wait。
+2. Workflow、AgentRun 或 WakeRequest 终态；
+3. 协议错误与一次自动修复；
+4. `input_required/auth_required/approval_required` 等等待态；
+5. Provider 失败、超时与有限重试；
+6. Coordinator Proposal 校验与执行；
+7. 普通角色结果回流后唤醒 Coordinator；
+8. 用户消息进入 Coordinator 路由；
+9. 无可执行动作则 `wait` 或 `paused`。
 
-### 6.6 Coordinator Bridge
+v1 不做普通角色之间的直接交接，也不做 join barrier。所有语义路由都经过 Coordinator，但 Coordinator 的 Proposal 必须由 Control Plane 校验后才生效。
 
-Coordinator 处理需求对齐、冲突、范围变化、模糊 handoff、重试耗尽和最终完成判断。它只能产生 DispatchProposal，不能直接修改状态或调用 session。
+### 7.6 Coordinator Bridge
 
-### 6.7 Policy Validator 与 Dispatch Planner
+Coordinator 处理需求对齐、冲突、范围变化、模糊路由、重试耗尽和最终完成判断。它只能产生 RoutingProposal / DispatchProposal，不能直接修改状态或调用 session。
+
+### 7.7 Policy Validator 与 Dispatch Planner
 
 派遣前依次验证：
 
@@ -268,7 +391,7 @@ Coordinator 处理需求对齐、冲突、范围变化、模糊 handoff、重试
 6. session 可用或可排队；
 7. hop/retry/no-op 限制未超出。
 
-### 6.8 Context Compiler
+### 7.8 Context Compiler
 
 Compiler 生成不可变 ContextSnapshot：
 
@@ -284,60 +407,73 @@ Compiler 生成不可变 ContextSnapshot：
 
 它不复制其他 session 的完整聊天历史。
 
-### 6.9 Dispatcher 与 Watchdog
+### 7.9 Dispatcher 与 Watchdog
 
-Dispatcher 使用持久化 mailbox、lease、deadline 和 retry。Watchdog 检测 pending 超时、lease 过期、未消费 handoff、已满足 barrier、全体 sleeping 和长期无状态进展。二者都通过事件反馈 Control Plane。
+Dispatcher 使用持久化 mailbox、lease、deadline 和 retry。Watchdog / Reconciler 检测 pending 超时、lease 过期、approval callback 丢失、retry_pending 未恢复、全体 sleeping 和长期无状态进展。二者都通过事件反馈 Control Plane。
 
 ## 8. 标准信息流
 
+旧版 Writer / Reviewer / Barrier 流程已经不再是 v1 主路径。当前实现采用 Coordinator 中心路由，但物理投递必须经过 `WakeRequest → Dispatcher → SessionBinding`，不能画成 Control Plane 直接调用 session。
+
 ```mermaid
 sequenceDiagram
+    autonumber
     actor User as 用户
     participant CP as Control Plane
-    participant DB as Database
-    participant Writer as Writer Session
-    participant Reviewer as Reviewer Session
+    participant DB as 数据库
+    participant D as Dispatcher
     participant Coord as Coordinator Session
+    participant Worker as 普通角色 Session
 
-    CP->>DB: 事务：AgentRun + WakeRequest + ContextSnapshot
-    CP-->>Writer: 异步投递 WakeRequest
-    Writer-->>CP: SessionResponse + Artifact + Handoff
-    CP->>DB: 事务：Output + Event + Artifact + 状态
-    CP->>DB: 事务：Review AgentRun + WakeRequest
-    CP-->>Reviewer: 异步投递评审消息
-    Reviewer-->>CP: review Artifact
-    CP->>DB: 事务：Review Event + Barrier
+    User->>CP: 用户消息（@角色只作为路由建议）
+    CP->>DB: 事务：保存 A2AMessage(user_request)
+    CP->>DB: 事务：创建 Coordinator AgentRun + WakeRequest(pending) + ContextSnapshot
 
-    alt 评审通过且下一步明确
-        CP->>DB: 推进 WorkItem
-    else 需要修改
-        CP-->>Writer: 同一/新 AgentRun 的修订消息
-    else 存在冲突或阻塞
-        CP-->>Coord: 请求语义决策
-        Coord-->>CP: DispatchProposal
-        CP->>DB: Policy 校验后持久化决策
-    end
+    D->>DB: lease Coordinator WakeRequest，pending → leased → running
+    D->>Coord: 投递路由上下文、成员目录、routing 提交要求
+    Coord->>D: submit_turn_result(routing_action, target_profile_id, forwarded_content)
+    D->>CP: 提交 Coordinator 结构化回执
+    CP->>DB: 事务：保存 SessionOutput，校验 Proposal，写 DispatchDecision
 
-    opt 需要用户输入
-        CP-->>User: input_required
-        User-->>CP: 同一 AgentRun 的补充 Message
+    alt Proposal 合法且目标可运行
+        CP->>DB: 事务：创建 delegation message + Worker AgentRun + WakeRequest(pending)
+        D->>DB: lease Worker WakeRequest，pending → leased → running
+        D->>Worker: 投递本轮 objective + forwarded_content + submit 要求
+        Worker->>D: submit_turn_result(outbound_message / result)
+        D->>CP: 提交 Worker 结构化回执
+        CP->>DB: 事务：保存 SessionOutput / result message
+        CP->>DB: 事务：创建下一轮 Coordinator WakeRequest(pending)
+    else Proposal 非法或目标不可用
+        CP->>DB: 事务：记录拒绝原因 / protocol.invalid / failed decision
+        CP->>DB: 事务：创建 Coordinator 修正 WakeRequest 或暂停为 input_required
+    else 需要用户介入
+        CP->>DB: 事务：标记 input_required / approval_required
+        CP-->>User: 通过 API/WS 展示补充输入或工具审批
     end
 ```
 
-### Reviewer Barrier
+这条流的核心约束：
+
+- 用户 `@某角色` 不直接创建目标角色 WakeRequest，只作为 Coordinator 的路由建议。
+- Control Plane 不直接调用 Coordinator 或普通角色；所有 session 唤醒都通过 `WakeRequest` 和 Dispatcher。
+- 普通角色不能直接把结果转发给另一个普通角色；结果必须先落库，再触发下一轮 Coordinator 路由。
+- Coordinator 只能提交 Proposal；目标是否合法、是否属于当前任务组、是否能被唤醒，由 Control Plane 校验。
+- 所有可恢复节点都落在数据库：A2AMessage、WakeRequest、ContextSnapshot、SessionOutput、DispatchDecision、ToolApprovalRequest。
+
+### 未来：并行 Barrier（v1 未实现）
+
+并行评审、quorum、join barrier 不是当前 v1 的调度能力。保留这个目标态只用于说明未来方向，不能把它当作当前实现或 Prompt 约束。
 
 ```mermaid
 flowchart LR
-    Commit[Writer Artifact] --> A[Reviewer A]
-    Commit --> B[Reviewer B]
-    Commit --> C[Reviewer C]
-    A --> Barrier{Join Barrier}
-    B --> Barrier
-    C --> Barrier
-    Barrier -->|未满足| Wait[Wait]
-    Barrier -->|Request changes| Revision[Writer Revision]
-    Barrier -->|Block| Coordinator[Coordinator]
-    Barrier -->|Quorum reached| Summary[Summarizing]
+    Start[同一输入] -.未来并行派发.-> A[Reviewer A]
+    Start -.未来并行派发.-> B[Reviewer B]
+    Start -.未来并行派发.-> C[Reviewer C]
+    A -.结果.-> Barrier{Join Barrier}
+    B -.结果.-> Barrier
+    C -.结果.-> Barrier
+    Barrier -.未到齐.-> Wait[wait]
+    Barrier -.到齐.-> Coord[Coordinator 汇总 / 冲突处理]
 ```
 
 ## 9. 并发、一致性与恢复
@@ -353,17 +489,31 @@ flowchart LR
 
 ## 10. 模块边界
 
+模块边界按“谁允许依赖谁”理解，不按运行顺序理解：
+
 ```mermaid
-flowchart LR
-    API[API / UI Adapter] --> App[Application Services]
-    Provider[Provider Adapter] --> App
-    External[Future LF A2A Adapter] -.-> App
-    App --> Domain[Domain: Workflow / AgentRun / Policy]
-    App --> Ports[Repository & Dispatcher Ports]
-    Infra[SQLAlchemy / SDK / WebSocket] --> Ports
+flowchart TB
+    UI["Frontend<br/>TaskDetail / Control Plane Panel"] --> API["FastAPI Routes<br/>tasks / control_plane / approvals"]
+    API --> Service["ControlPlaneService<br/>应用服务入口"]
+    Service --> Domain["Domain Rules<br/>Decision / Policy / Submission Schema"]
+    Service --> Repo["Repositories / SQLAlchemy Models"]
+    Service --> Dispatcher["Dispatcher / Reconciler"]
+    Dispatcher --> Runtime["AgentRuntimeService"]
+    Runtime --> Provider["Provider Adapter<br/>ClaudeCodeProvider"]
+    Provider --> SDK["Claude Code SDK / MCP"]
+    Repo --> DB[("SQLite")]
+
+    Domain -.不得依赖.-> API
+    Domain -.不得依赖.-> Provider
+    Domain -.不得依赖.-> SDK
 ```
 
-Domain 不依赖 FastAPI、SQLAlchemy、WebSocket、Provider SDK 或官方 A2A SDK。
+边界规则：
+
+- `Domain Rules` 不依赖 FastAPI、SQLAlchemy session、WebSocket、Provider SDK 或 Claude 专有类型。
+- `ControlPlaneService` 可以编排 Repository、Decision、Dispatcher，但不直接调用 Claude SDK。
+- `Dispatcher / Runtime` 负责 Provider 调用和恢复，不决定语义路由。
+- `Provider Adapter` 只做外部 SDK 适配和事件转换，不读写业务数据库。
 
 ## 11. 验收标准
 
@@ -378,7 +528,7 @@ Domain 不依赖 FastAPI、SQLAlchemy、WebSocket、Provider SDK 或官方 A2A S
 ## Implemented v1 boundary
 
 The backend now uses `ControlPlaneService` plus a durable `Dispatcher`. New Tasks bootstrap a
-Coordinator AgentRun; message mentions and handoffs create persisted WakeRequests. Provider network
+Coordinator AgentRun; user messages and Coordinator proposals create persisted WakeRequests. Provider network
 calls occur after lease commit. v1 dispatches one target at a time and intentionally omits join
 barriers and quorum. The former `OrchestrationLoop` is no longer wired into application startup.
 
@@ -389,6 +539,13 @@ A terminal task status closes one dispatch cycle; it does not make the task immu
 Context is role-scoped. Coordinator receives the current route envelope, bounded conversation route history, task description, and active member directory. Ordinary roles receive only the current objective, current inbound message, task identity/title, workflow version, and explicit references; their Provider Session already carries its own turn history.
 
 `session_bindings` is the Control Plane authority for `(task, profile) → Provider Session`. `agent_sessions` is the provider-session ledger used by runtime diagnostics and legacy APIs. Dispatcher creation, restoration, telemetry, and startup reconciliation keep the ledger synchronized; it is not a second routing authority.
+
 ## Provider Session Titles
 
 Session naming is a provider capability, not a Claude-specific Control Plane concern. `ProviderCapabilities.session_titles` advertises support, `SessionCreateRequest.session_title` carries the requested initial title, and `AgentProvider.rename_session()` provides post-creation rename. The runtime persists the resulting `session_title` metadata. Claude Code titles use `EditBoard [{display_name}|{role}:{profile_id}] task:{task_id[:8]}`. Because Claude creates its local transcript on the first real turn, the adapter defers an initial `FileNotFoundError` and applies the title after the first `ResultMessage`.
+
+## Claude Code 权限模式与工具审批（实现态）
+
+Control Plane 不限制 Claude Code 原生工具集合，只在 Provider 层追加 EditBoard MCP server。每个任务内的角色都有独立的 `permission_mode`，由任务详情页设置并在 Dispatcher 创建 `TurnRequest` 时传给 Claude Code SDK。支持值保持 Claude Code 原生枚举：`default`、`acceptEdits`、`plan`、`auto`、`dontAsk`、`bypassPermissions`。
+
+当 Claude Code 通过 SDK `can_use_tool` 请求工具审批时，协议工具 `mcp__editboard__submit_turn_result` 直接放行；其它工具调用被记录为 `tool_approval_requests`，当前 `WakeRequest` 进入 `approval_required`，前端展示角色、工具名和参数供用户批准或拒绝。若服务重启导致 SDK 回调丢失，批准后同一 `WakeRequest` 会进入 `retry_pending`，由 Dispatcher 重新派发同一个任务上下文。

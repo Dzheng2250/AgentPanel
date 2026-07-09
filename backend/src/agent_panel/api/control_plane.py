@@ -10,6 +10,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_panel.control_plane.permissions import (
+    VALID_PERMISSION_MODES,
+    ToolApprovalService,
+    ensure_task_agent_permissions,
+    list_task_agent_permissions,
+)
 from agent_panel.control_plane.service import ControlPlaneError, ControlPlaneService
 from agent_panel.db.control_plane_models import (
     A2AMessage,
@@ -18,7 +24,9 @@ from agent_panel.db.control_plane_models import (
     DispatchDecision,
     SessionBinding,
     SessionOutput,
+    TaskAgentPermission,
     TaskWorkflow,
+    ToolApprovalRequest,
     WakeRequest,
     WorkflowEvent,
 )
@@ -27,11 +35,17 @@ from agent_panel.db.session import SessionLocal
 
 router = APIRouter()
 _service: ControlPlaneService | None = None
+_approval_service: ToolApprovalService | None = None
 
 
 def set_service(service: ControlPlaneService) -> None:
     global _service
     _service = service
+
+
+def set_approval_service(service: ToolApprovalService) -> None:
+    global _approval_service
+    _approval_service = service
 
 
 async def get_session():
@@ -135,6 +149,20 @@ async def task_control_plane(task_id: str, session: AsyncSession = Depends(get_s
         .scalars()
         .all()
     )
+    await ensure_task_agent_permissions(session, task_id)
+    permissions = await list_task_agent_permissions(session, task_id)
+    approvals = (
+        (
+            await session.execute(
+                select(ToolApprovalRequest)
+                .where(ToolApprovalRequest.task_id == task_id)
+                .order_by(ToolApprovalRequest.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await session.commit()
     return {
         "workflow": {
             "task_id": workflow.task_id,
@@ -171,6 +199,37 @@ async def task_control_plane(task_id: str, session: AsyncSession = Depends(get_s
                 "updated_at": row.updated_at,
             }
             for row in runs
+        ],
+        "task_agent_permissions": [
+            {
+                "id": row.id,
+                "task_id": row.task_id,
+                "profile_id": row.agent_profile_id,
+                "provider": row.provider,
+                "permission_mode": row.permission_mode,
+                "updated_at": row.updated_at,
+            }
+            for row in permissions
+        ],
+        "tool_approvals": [
+            {
+                "id": row.id,
+                "task_id": row.task_id,
+                "wake_request_id": row.wake_request_id,
+                "agent_run_id": row.agent_run_id,
+                "session_binding_id": row.session_binding_id,
+                "profile_id": row.profile_id,
+                "provider": row.provider,
+                "tool_name": row.tool_name,
+                "tool_input": _json(row.tool_input_json, {}),
+                "tool_use_id": row.tool_use_id,
+                "permission_context": _json(row.permission_context_json, {}),
+                "status": row.status,
+                "decision_reason": row.decision_reason,
+                "created_at": row.created_at,
+                "decided_at": row.decided_at,
+            }
+            for row in approvals
         ],
         "wake_requests": [
             {
@@ -264,6 +323,105 @@ async def task_control_plane(task_id: str, session: AsyncSession = Depends(get_s
             for row in events
         ],
     }
+
+
+class PermissionModeBody(BaseModel):
+    permission_mode: str
+
+
+def _permission_out(row: TaskAgentPermission) -> dict:
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "profile_id": row.agent_profile_id,
+        "provider": row.provider,
+        "permission_mode": row.permission_mode,
+        "updated_at": row.updated_at,
+    }
+
+
+def _approval_out(row: ToolApprovalRequest) -> dict:
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "wake_request_id": row.wake_request_id,
+        "agent_run_id": row.agent_run_id,
+        "session_binding_id": row.session_binding_id,
+        "profile_id": row.profile_id,
+        "provider": row.provider,
+        "tool_name": row.tool_name,
+        "tool_input": _json(row.tool_input_json, {}),
+        "tool_use_id": row.tool_use_id,
+        "permission_context": _json(row.permission_context_json, {}),
+        "status": row.status,
+        "decision_reason": row.decision_reason,
+        "created_at": row.created_at,
+        "decided_at": row.decided_at,
+    }
+
+
+@router.get("/tasks/{task_id}/agent-permissions")
+async def list_agent_permissions(task_id: str, session: AsyncSession = Depends(get_session)):
+    try:
+        async with session.begin():
+            await ensure_task_agent_permissions(session, task_id)
+        rows = await list_task_agent_permissions(session, task_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return [_permission_out(row) for row in rows]
+
+
+@router.patch("/tasks/{task_id}/agent-permissions/{profile_id}")
+async def update_agent_permission(task_id: str, profile_id: str, body: PermissionModeBody):
+    if _approval_service is None:
+        raise HTTPException(503, "approval service not initialized")
+    if body.permission_mode not in VALID_PERMISSION_MODES:
+        raise HTTPException(422, f"invalid permission_mode: {body.permission_mode}")
+    try:
+        row = await _approval_service.set_permission_mode(task_id, profile_id, body.permission_mode)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return _permission_out(row)
+
+
+@router.get("/tasks/{task_id}/tool-approvals")
+async def list_tool_approvals(task_id: str, session: AsyncSession = Depends(get_session)):
+    rows = (
+        (
+            await session.execute(
+                select(ToolApprovalRequest)
+                .where(ToolApprovalRequest.task_id == task_id)
+                .order_by(ToolApprovalRequest.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [_approval_out(row) for row in rows]
+
+
+class ApprovalDecisionBody(BaseModel):
+    reason: str = ""
+
+
+@router.post("/tool-approvals/{approval_id}/approve", status_code=202)
+async def approve_tool(approval_id: str, body: ApprovalDecisionBody):
+    if _approval_service is None:
+        raise HTTPException(503, "approval service not initialized")
+    try:
+        return await _approval_service.decide(approval_id, approved=True, reason=body.reason)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/tool-approvals/{approval_id}/deny", status_code=202)
+async def deny_tool(approval_id: str, body: ApprovalDecisionBody):
+    if _approval_service is None:
+        raise HTTPException(503, "approval service not initialized")
+    try:
+        return await _approval_service.decide(approval_id, approved=False, reason=body.reason)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @router.get("/agent-runs/{run_id}")

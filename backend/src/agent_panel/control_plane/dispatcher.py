@@ -31,6 +31,7 @@ from agent_panel.control_plane.constants import (
     WorkflowEventType,
     WorkflowState,
 )
+from agent_panel.control_plane.permissions import ToolApprovalService
 from agent_panel.control_plane.policy import (
     DEFAULT_LEASE_SECONDS,
     DEFAULT_POLL_INTERVAL,
@@ -82,6 +83,7 @@ class Dispatcher:
         self.lease_seconds = lease_seconds
         self.worker_id = worker_id or f"worker-{uuid4()}"
         self.event_sink = event_sink
+        self.approvals = ToolApprovalService(session_factory, event_sink=event_sink)
         self._providers: dict[str, AgentProvider] = {}
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -274,6 +276,7 @@ class Dispatcher:
         request, binding, run, profile, snapshot = await self._load_execution(request_id)
         provider = self._providers.setdefault(binding.provider, get_provider(binding.provider))
         runtime_tool = self._submission_tool(profile.id, snapshot)
+        permission_policy = await self._permission_policy(request.task_id, profile.id)
         binding_metadata = json.loads(binding.metadata_json or "{}")
         tool_contract_version = TOOL_CONTRACT_VERSION
         prompt_version = hashlib.sha256(
@@ -310,7 +313,7 @@ class Dispatcher:
                         f"task:{binding.task_id[:SESSION_TITLE_ID_PREFIX]}"
                     ),
                     system_instruction=self._system_instruction(profile.system_prompt),
-                    permission_policy=PermissionPolicy(),
+                    permission_policy=permission_policy,
                     provider_options=json.loads(profile.backend_config_json or "{}"),
                     runtime_tools=(runtime_tool,),
                 )
@@ -340,6 +343,7 @@ class Dispatcher:
                 self._build_prompt(request, run, snapshot),
                 runtime_tool,
                 context,
+                permission_policy,
             ),
             timeout=self._remaining_seconds(request.deadline_at),
         )
@@ -357,6 +361,7 @@ class Dispatcher:
                     self._protocol_repair_prompt(profile.id, snapshot),
                     runtime_tool,
                     context,
+                    permission_policy,
                 ),
                 timeout=self._remaining_seconds(request.deadline_at),
             )
@@ -370,6 +375,15 @@ class Dispatcher:
     @staticmethod
     def _routing_schema_constraints(snapshot: ContextSnapshot | None) -> list[str]:
         return routing_schema_constraints(snapshot)
+
+    async def _permission_policy(self, task_id: str, profile_id: str) -> PermissionPolicy:
+        mode = await self.approvals.get_permission_mode(task_id, profile_id)
+        return PermissionPolicy(
+            provider_overrides={
+                "claude_code_permission_mode": mode,
+                "tool_approval_handler": self.approvals.request_tool_approval,
+            }
+        )
 
     def _submission_tool(
         self, profile_id: str, snapshot: ContextSnapshot | None = None
@@ -472,6 +486,7 @@ class Dispatcher:
         prompt: str,
         runtime_tool: RuntimeTool,
         context: TurnExecutionContext,
+        permission_policy: PermissionPolicy,
     ) -> bool:
         submitted = False
         raw: list[str] = []
@@ -480,7 +495,7 @@ class Dispatcher:
             session_ref,
             TurnRequest(
                 prompt=prompt,
-                permission_policy=PermissionPolicy(),
+                permission_policy=permission_policy,
                 runtime_tools=(runtime_tool,),
                 execution_context=context,
             ),

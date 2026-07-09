@@ -445,3 +445,29 @@ complete_request(request_id, provider_result) → output_id
 Legacy WorkItem claim/commit/decision/summary commands return HTTP 410. Structured Session results
 are accepted only through `submit_turn_result`; raw Provider text is diagnostic and never drives
 state transitions.
+## 8. Claude Code 权限与工具审批 API
+
+任务级角色权限：
+
+- `GET /tasks/{task_id}/agent-permissions`：返回当前任务中 coordinator 与组内 active 角色的 provider、profile_id 和 `permission_mode`。
+- `PATCH /tasks/{task_id}/agent-permissions/{profile_id}`：更新该任务内角色的 Claude Code `permission_mode`。
+
+请求体：
+
+```json
+{ "permission_mode": "auto" }
+```
+
+工具审批：
+
+- `GET /tasks/{task_id}/tool-approvals`：返回该任务的工具审批记录。
+- `POST /tool-approvals/{approval_id}/approve`：批准一次 pending 工具调用。
+- `POST /tool-approvals/{approval_id}/deny`：拒绝一次 pending 工具调用。
+
+请求体：
+
+```json
+{ "reason": "允许本次测试命令" }
+```
+
+`GET /tasks/{task_id}/control-plane` 额外返回 `task_agent_permissions` 与 `tool_approvals`。审批状态变更通过既有 `control_plane_updated` WebSocket 事件通知前端刷新。

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from agent_panel.api import control_plane as control_api
 from agent_panel.api import work_items as work_items_api
+from agent_panel.control_plane.permissions import ToolApprovalService
 from agent_panel.control_plane.service import ControlPlaneService
 from agent_panel.db.models import AgentGroup, AgentProfile, Base, Task
 
@@ -41,6 +42,7 @@ async def test_control_plane_view_and_legacy_endpoint() -> None:
     service = ControlPlaneService(factory)
     request_id = await service.bootstrap_task("task-1")
     control_api.set_service(service)
+    control_api.set_approval_service(ToolApprovalService(factory))
 
     async def session_override():
         async with factory() as session:
@@ -54,6 +56,11 @@ async def test_control_plane_view_and_legacy_endpoint() -> None:
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         view = await client.get("/api/tasks/task-1/control-plane")
+        permissions = await client.get("/api/tasks/task-1/agent-permissions")
+        patched = await client.patch(
+            "/api/tasks/task-1/agent-permissions/coordinator",
+            json={"permission_mode": "auto"},
+        )
         legacy = await client.post("/api/work-items/wi-1/commit")
         cancel = await client.post(f"/api/wake-requests/{request_id}/cancel")
         replay = await client.post(f"/api/wake-requests/{request_id}/replay")
@@ -63,6 +70,10 @@ async def test_control_plane_view_and_legacy_endpoint() -> None:
     assert view.json()["wake_requests"][0]["route_message_id"]
     assert view.json()["agent_runs"][0]["inbound_message_id"]
     assert view.json()["a2a_messages"][0]["kind"] == "user_request"
+    assert view.json()["task_agent_permissions"][0]["permission_mode"] == "default"
+    assert view.json()["tool_approvals"] == []
+    assert permissions.json()[0]["profile_id"] == "coordinator"
+    assert patched.json()["permission_mode"] == "auto"
     assert legacy.status_code == 410
     assert cancel.json()["status"] == "canceled"
     assert replay.status_code == 201

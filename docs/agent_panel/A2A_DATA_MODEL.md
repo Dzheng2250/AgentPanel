@@ -443,3 +443,15 @@ SessionOutput `wake_request_id` provide idempotency.
 - `agent_sessions` records the actual Provider Session lifecycle, activity, metadata, and cumulative cost for diagnostics and compatibility.
 - `session_bindings.external_session_id` maps to `agent_sessions.session_id`. Startup reconciliation backfills missing ledger rows idempotently.
 - Task completion or abort does not delete either record. A later user message can resume the workflow and reuse the binding. Task deletion archives the provider-session ledger according to the existing retention policy.
+
+## 9. 权限模式与工具审批表
+
+### `task_agent_permissions`
+
+任务内角色的 Claude Code 权限模式配置。唯一约束为 `(task_id, agent_profile_id)`。默认模式为 `default`，可选值为 `default`、`acceptEdits`、`plan`、`auto`、`dontAsk`、`bypassPermissions`。该表是任务级配置，不修改全局 `agent_profiles`。
+
+### `tool_approval_requests`
+
+Claude Code SDK `can_use_tool` 触发的持久化审批请求。记录 `task_id`、`wake_request_id`、`agent_run_id`、`session_binding_id`、`profile_id`、`tool_name`、`tool_input_json`、`tool_use_id`、`permission_context_json`、`status`、审批原因和时间戳。唯一约束为 `(wake_request_id, tool_use_id)`，避免同一次工具调用重复生成审批卡片。
+
+新增 WakeRequest 状态：`approval_required`。该状态表示 Provider turn 正等待用户审批，不参与 `lease_next()`。若审批回调仍在进程内，用户决定会直接返回 SDK；若回调已因重启丢失，批准会把 WakeRequest 放回 `retry_pending`，拒绝会标记失败。

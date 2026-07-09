@@ -14,6 +14,20 @@ from agent_panel.backends.types import (
 )
 
 
+class PermissionResultAllow:
+    def __init__(self, behavior="allow", updated_input=None, updated_permissions=None):
+        self.behavior = behavior
+        self.updated_input = updated_input
+        self.updated_permissions = updated_permissions
+
+
+class PermissionResultDeny:
+    def __init__(self, behavior="deny", message="", interrupt=False):
+        self.behavior = behavior
+        self.message = message
+        self.interrupt = interrupt
+
+
 @pytest.mark.asyncio
 async def test_claude_maps_runtime_tool_to_in_process_mcp(monkeypatch) -> None:
     calls = []
@@ -80,6 +94,8 @@ async def test_claude_maps_runtime_tool_to_in_process_mcp(monkeypatch) -> None:
         AssistantMessage=AssistantMessage,
         ClaudeAgentOptions=Options,
         ClaudeSDKClient=Client,
+        PermissionResultAllow=PermissionResultAllow,
+        PermissionResultDeny=PermissionResultDeny,
         ResultMessage=ResultMessage,
         TextBlock=TextBlock,
         ToolUseBlock=ToolUseBlock,

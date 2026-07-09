@@ -967,3 +967,17 @@ fix(a2a): 修复控制面路由、会话账本与任务恢复问题
 - 渲染精简后的 Wake Prompt，隐藏 request/run/session/message/state_version 等内部元数据
 - 更新 Coordinator Prompt、控制面交接文档和回归测试，明确确定性路由边界
 ```
+## 15. Claude Code 权限模式与前端审批闭环
+
+本轮新增任务级角色 `permission_mode` 与工具审批闭环。实现原则：Agent Panel 不限制 Claude Code 原生工具能力，不设置 `tools`、`allowed_tools` 或 `disallowed_tools` 来收窄工具集合；Provider 只追加 EditBoard MCP server，并把任务内角色配置的 Claude Code 原生 `permission_mode` 传给 SDK。
+
+任务详情页 Control Plane 现在展示“角色权限”和“待审批工具调用”。角色权限来自 `task_agent_permissions`，作用域是当前 task + profile，不写入全局 AgentProfile。用户可以为每个角色选择 `default`、`acceptEdits`、`plan`、`auto`、`dontAsk` 或 `bypassPermissions`。
+
+Claude Provider 接入 SDK `can_use_tool`：
+
+- `mcp__editboard__submit_turn_result` 是协议工具，永远允许；否则 A2A 闭环会断。
+- 其它工具请求进入 `tool_approval_requests`，当前 WakeRequest 标记为 `approval_required`。
+- 前端批准/拒绝后，后端把结果返回给等待中的 SDK callback。
+- 如果服务重启导致 callback 丢失，批准会把原 WakeRequest 标记为 `retry_pending`，由 Dispatcher 重新派发；拒绝则失败该请求。
+
+后续如果要做 LLM 自动审批，必须作为独立审批器接在 `ToolApprovalService` 之后，不能让业务角色审批自己的工具调用，也不能靠自然语言解析来决定权限。

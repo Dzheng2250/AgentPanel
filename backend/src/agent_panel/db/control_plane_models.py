@@ -235,6 +235,52 @@ class Artifact(Base):
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
 
 
+class TaskAgentPermission(Base):
+    __tablename__ = "task_agent_permissions"
+    __table_args__ = (UniqueConstraint("task_id", "agent_profile_id"),)
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True, default=_uuid)
+    task_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    agent_profile_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("agent_profiles.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    permission_mode: Mapped[str] = mapped_column(Text, nullable=False, default="default")
+    created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
+    updated_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
+
+
+class ToolApprovalRequest(Base):
+    __tablename__ = "tool_approval_requests"
+    __table_args__ = (UniqueConstraint("wake_request_id", "tool_use_id"),)
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True, default=_uuid)
+    task_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    wake_request_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("wake_requests.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    agent_run_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    session_binding_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("session_bindings.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[str] = mapped_column(Text, ForeignKey("agent_profiles.id"), nullable=False)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_name: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_input_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    tool_use_id: Mapped[str] = mapped_column(Text, nullable=False)
+    permission_context_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending", index=True)
+    decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
+    decided_at: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class WorkflowEvent(Base):
     __tablename__ = "workflow_events"
 

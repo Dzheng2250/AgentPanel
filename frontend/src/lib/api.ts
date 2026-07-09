@@ -1,7 +1,7 @@
 // REST API client
 
 import type {
-  Task, WorkItem, Message, AgentProfile, AgentGroup, HealthInfo, ControlPlaneView,
+  Task, WorkItem, Message, AgentProfile, AgentGroup, HealthInfo, ControlPlaneView, ClaudePermissionMode, TaskAgentPermission, ToolApprovalRequestView,
 } from '../types';
 
 const BASE = '/api';
@@ -109,6 +109,22 @@ export const api = {
   replayWakeRequest: (requestId: string) =>
     request<Record<string, any>>(`/wake-requests/${requestId}/replay`, { method: 'POST' }),
 
+  getAgentPermissions: (taskId: string) =>
+    request<TaskAgentPermission[]>(`/tasks/${taskId}/agent-permissions`),
+  updateAgentPermission: (taskId: string, profileId: string, permissionMode: ClaudePermissionMode) =>
+    request<TaskAgentPermission>(`/tasks/${taskId}/agent-permissions/${profileId}`, {
+      method: 'PATCH', body: JSON.stringify({ permission_mode: permissionMode }),
+    }),
+  getToolApprovals: (taskId: string) =>
+    request<ToolApprovalRequestView[]>(`/tasks/${taskId}/tool-approvals`),
+  approveToolApproval: (approvalId: string, reason = '') =>
+    request<Record<string, any>>(`/tool-approvals/${approvalId}/approve`, {
+      method: 'POST', body: JSON.stringify({ reason }),
+    }),
+  denyToolApproval: (approvalId: string, reason = '') =>
+    request<Record<string, any>>(`/tool-approvals/${approvalId}/deny`, {
+      method: 'POST', body: JSON.stringify({ reason }),
+    }),
   // Logs
   getLogs: (maxLines = 200, level?: string) => {
     const q = new URLSearchParams();

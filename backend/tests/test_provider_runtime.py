@@ -23,6 +23,20 @@ from agent_panel.backends import (
 from agent_panel.backends.claude_provider import ClaudeCodeProvider
 
 
+class PermissionResultAllow:
+    def __init__(self, behavior="allow", updated_input=None, updated_permissions=None):
+        self.behavior = behavior
+        self.updated_input = updated_input
+        self.updated_permissions = updated_permissions
+
+
+class PermissionResultDeny:
+    def __init__(self, behavior="deny", message="", interrupt=False):
+        self.behavior = behavior
+        self.message = message
+        self.interrupt = interrupt
+
+
 class FakeProvider:
     name = "fake"
 
@@ -208,6 +222,8 @@ async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
         AssistantMessage=AssistantMessage,
         ClaudeAgentOptions=Options,
         ClaudeSDKClient=Client,
+        PermissionResultAllow=PermissionResultAllow,
+        PermissionResultDeny=PermissionResultDeny,
         ResultMessage=ResultMessage,
         rename_session=rename_session,
         TextBlock=TextBlock,
@@ -252,7 +268,9 @@ async def test_claude_provider_bootstrap_resume_and_events(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_claude_provider_exposes_runtime_tools_as_mcp_allowed_tools(monkeypatch):
+async def test_claude_provider_exposes_runtime_tools_as_mcp_without_restricting_native_tools(
+    monkeypatch,
+):
     seen_options = []
 
     class Options:
@@ -287,6 +305,8 @@ async def test_claude_provider_exposes_runtime_tools_as_mcp_allowed_tools(monkey
     sdk = SimpleNamespace(
         ClaudeAgentOptions=Options,
         ClaudeSDKClient=Client,
+        PermissionResultAllow=PermissionResultAllow,
+        PermissionResultDeny=PermissionResultDeny,
         create_sdk_mcp_server=create_sdk_mcp_server,
         tool=sdk_tool,
     )
@@ -314,7 +334,7 @@ async def test_claude_provider_exposes_runtime_tools_as_mcp_allowed_tools(monkey
     )
 
     assert "tools" not in seen_options[0]
-    assert seen_options[0]["allowed_tools"] == ["mcp__editboard__submit_turn_result"]
+    assert "allowed_tools" not in seen_options[0]
     assert "disallowed_tools" not in seen_options[0]
     assert "editboard" in seen_options[0]["mcp_servers"]
 
@@ -382,6 +402,8 @@ async def test_claude_provider_rebuilds_cached_client_when_runtime_tools_change(
         AssistantMessage=AssistantMessage,
         ClaudeAgentOptions=Options,
         ClaudeSDKClient=Client,
+        PermissionResultAllow=PermissionResultAllow,
+        PermissionResultDeny=PermissionResultDeny,
         ResultMessage=ResultMessage,
         TextBlock=TextBlock,
         ToolUseBlock=ToolUseBlock,
@@ -447,11 +469,11 @@ async def test_claude_provider_rebuilds_cached_client_when_runtime_tools_change(
     assert "tools" not in seen_options[0]
     assert seen_options[1]["resume"] == ref.external_id
     assert "tools" not in seen_options[1]
-    assert seen_options[1]["allowed_tools"] == ["mcp__editboard__submit_turn_result"]
+    assert "allowed_tools" not in seen_options[1]
     assert "disallowed_tools" not in seen_options[1]
     assert "editboard" in seen_options[1]["mcp_servers"]
     assert seen_options[2]["resume"] == ref.external_id
-    assert seen_options[2]["allowed_tools"] == ["mcp__editboard__submit_turn_result"]
+    assert "allowed_tools" not in seen_options[2]
     assert "tools" not in seen_options[2]
     assert "disallowed_tools" not in seen_options[2]
     assert [event.type for event in events] == ["completed"]
@@ -470,3 +492,133 @@ async def test_claude_rejects_unmapped_permission_policy():
                 permission_policy=PermissionPolicy(mode="read_only"),
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_claude_provider_passes_permission_mode_and_approval_callback(monkeypatch):
+    seen_options = []
+    approval_payloads = []
+    approval_results = []
+
+    class Options:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+            seen_options.append(kwargs)
+
+    class ResultMessage:
+        session_id = "sid"
+        is_error = False
+        errors = []
+        subtype = "success"
+        duration_ms = 1
+        num_turns = 1
+        total_cost_usd = 0
+        usage = {}
+        result = "done"
+
+    class AssistantMessage:
+        content = []
+
+    class TextBlock:
+        pass
+
+    class ToolUseBlock:
+        pass
+
+    class ToolResultBlock:
+        pass
+
+    class Client:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            return None
+
+        async def disconnect(self):
+            return None
+
+        async def set_permission_mode(self, mode):
+            self.options.permission_mode = mode
+
+        async def query(self, prompt):
+            result = await self.options.can_use_tool(
+                "Bash",
+                {"command": "pytest -q"},
+                SimpleNamespace(tool_use_id="tool-1", title="Run tests"),
+            )
+            approval_results.append(result)
+
+        async def receive_response(self):
+            yield ResultMessage()
+
+    sdk = SimpleNamespace(
+        AssistantMessage=AssistantMessage,
+        ClaudeAgentOptions=Options,
+        ClaudeSDKClient=Client,
+        PermissionResultAllow=PermissionResultAllow,
+        PermissionResultDeny=PermissionResultDeny,
+        ResultMessage=ResultMessage,
+        TextBlock=TextBlock,
+        ToolUseBlock=ToolUseBlock,
+        ToolResultBlock=ToolResultBlock,
+        create_sdk_mcp_server=lambda name, version, tools: {"name": name, "tools": tools},
+        tool=lambda name, description, input_schema: lambda fn: SimpleNamespace(name=name, fn=fn),
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+
+    async def approve(payload):
+        approval_payloads.append(payload)
+        return {"decision": "allow", "reason": "test approved"}
+
+    context = TurnExecutionContext(
+        task_id="T-1",
+        agent_run_id="run-1",
+        wake_request_id="wake-1",
+        session_binding_id="binding-1",
+        profile_id="coordinator",
+        state_version=1,
+    )
+    runtime_tool = RuntimeTool(
+        name="submit_turn_result",
+        description="Submit result",
+        input_schema={"type": "object"},
+        handler=lambda args, ctx: None,
+    )
+    policy = PermissionPolicy(
+        provider_overrides={
+            "claude_code_permission_mode": "plan",
+            "tool_approval_handler": approve,
+        }
+    )
+
+    provider = ClaudeCodeProvider()
+    ref = await provider.create_session(
+        SessionCreateRequest(
+            profile_id="coordinator",
+            cwd="D:/workspace",
+            task_id="T-1",
+            permission_policy=policy,
+        )
+    )
+    events = [
+        event
+        async for event in provider.run_turn(
+            ref,
+            TurnRequest(
+                prompt="run tests",
+                permission_policy=policy,
+                runtime_tools=(runtime_tool,),
+                execution_context=context,
+            ),
+        )
+    ]
+
+    assert seen_options[0]["permission_mode"] == "plan"
+    assert "allowed_tools" not in seen_options[0]
+    assert "tools" not in seen_options[0]
+    assert callable(seen_options[0]["can_use_tool"])
+    assert approval_payloads[0]["tool_name"] == "Bash"
+    assert approval_payloads[0]["execution_context"]["wake_request_id"] == "wake-1"
+    assert approval_results[0].behavior == "allow"
+    assert [event.type for event in events] == ["completed"]
