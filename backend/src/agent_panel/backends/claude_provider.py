@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -22,6 +23,10 @@ from agent_panel.backends.types import (
 )
 
 log = logging.getLogger(__name__)
+
+# Default Claude model when neither provider_options["model"] nor session metadata
+# carries one. Override at runtime via the EDITBOARD_DEFAULT_MODEL env var.
+DEFAULT_MODEL = os.getenv("EDITBOARD_DEFAULT_MODEL", "MiniMax-M3")
 
 
 def _now_iso() -> str:
@@ -205,7 +210,7 @@ class ClaudeCodeProvider:
             if request.system_instruction_mode == "append_default"
             else request.system_instruction
         )
-        model = request.provider_options.get("model", "MiniMax-M3")
+        model = request.provider_options.get("model", DEFAULT_MODEL)
         session_id = str(uuid.uuid4())
         await self._get_or_create_client(
             cache_key=session_id,
@@ -272,7 +277,7 @@ class ClaudeCodeProvider:
             ToolUseBlock,
         )
 
-        model = request.provider_options.get("model", session.metadata.get("model", "MiniMax-M3"))
+        model = request.provider_options.get("model", session.metadata.get("model", DEFAULT_MODEL))
         client = await self._get_or_create_client(
             cache_key=session.external_id,
             cwd=session.cwd,
