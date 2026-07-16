@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 锚到 backend/ 根（而不是 CWD），无论从哪里启动 daemon，
@@ -15,7 +16,7 @@ class Settings(BaseSettings):
     """从环境变量 / .env 加载。"""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=_BACKEND_ROOT / ".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -47,6 +48,12 @@ class Settings(BaseSettings):
 
     # CORS
     cors_origins: list[str] = ["http://localhost:5173"]
+
+    @field_validator("agent_panel_data_dir", mode="after")
+    @classmethod
+    def resolve_data_dir(cls, value: Path) -> Path:
+        """Resolve relative overrides against backend/, independent of process CWD."""
+        return value if value.is_absolute() else (_BACKEND_ROOT / value).resolve()
 
     @property
     def db_path(self) -> Path:

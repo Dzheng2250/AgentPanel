@@ -10,7 +10,7 @@
 ```python
 class Settings(BaseSettings):
     # 数据目录
-    agent_panel_data_dir: Path = Path("./data")       # 锚到 backend/ 根（per M46）
+    agent_panel_data_dir: Path = BACKEND_ROOT / "data"
 
     # 服务
     host: str = "127.0.0.1"
@@ -45,7 +45,8 @@ class Settings(BaseSettings):
 # backend/.env.example — committed，不含真值
 
 # 数据目录（绝对或相对 backend/）
-AGENT_PANEL_DATA_DIR=./data
+# 留空时使用 backend/data；相对覆盖值也按 backend/ 解析
+# AGENT_PANEL_DATA_DIR=./data
 
 # 服务
 HOST=127.0.0.1
@@ -76,7 +77,7 @@ CORS_ORIGINS=["http://localhost:5173"]
 
 ```
 1. defaults (from Settings class)
-2. .env file (if exists) — case-insensitive
+2. `backend/.env` file (if exists) — case-insensitive，启动 CWD 无关
 3. process env vars (override .env)
 ```
 
@@ -85,8 +86,8 @@ CORS_ORIGINS=["http://localhost:5173"]
 ```python
 from agent_panel.config import settings
 
-print(settings.db_path)        # data/panel.db (or $AGENT_PANEL_DATA_DIR/panel.db)
-print(settings.log_dir)         # data/logs
+print(settings.db_path)        # <repo>/backend/data/panel.db
+print(settings.log_dir)        # <repo>/backend/data/logs
 ```
 
 → **不要** 在代码里 `os.getenv("FOO")` — 绕过 Settings，破坏单点配置。

@@ -107,7 +107,7 @@ claude login
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `AGENT_PANEL_DATA_DIR` | `./data` | SQLite + 日志目录 |
+| `AGENT_PANEL_DATA_DIR` | `<repo>/backend/data` | SQLite + 日志目录；相对覆盖值按 `backend/` 解析 |
 | `HOST` | `127.0.0.1` | 后端绑定地址 |
 | `PORT` | `8765` | 后端端口 |
 | `LOG_LEVEL` | `INFO` | DEBUG / INFO / WARNING / ERROR |
@@ -151,13 +151,12 @@ claude login
 ### 4.1 项目目录
 
 ```
-~/.agent-panel/                  # 默认（可改 AGENT_PANEL_DATA_DIR）
+backend/data/                    # 默认（可改 AGENT_PANEL_DATA_DIR）
 ├── panel.db                     # SQLite 主数据库
 ├── panel.db-wal                 # WAL 模式附加文件
 ├── panel.db-shm                 # shared memory
 ├── logs/
 │   └── panel-2026-07-03.log
-└── .git/                        # 项目本身的 git（不是 workspace 的）
 ```
 
 ### 4.2 Claude Code session 文件
@@ -307,13 +306,13 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ```bash
 # SQLite 在线备份（不锁表）
-sqlite3 /opt/agent-panel/backend/src/data/panel.db \
+sqlite3 /opt/agent-panel/backend/data/panel.db \
     ".backup '/backup/panel-$(date +%Y%m%d).db'"
 
 # 或用 Python
 python -c "
 import shutil, datetime
-src = '/opt/agent-panel/backend/src/data/panel.db'
+src = '/opt/agent-panel/backend/data/panel.db'
 dst = f'/backup/panel-{datetime.date.today()}.db'
 shutil.copy2(src, dst)
 "
@@ -323,7 +322,7 @@ shutil.copy2(src, dst)
 
 ```bash
 # /etc/cron.daily/agent-panel-backup
-sqlite3 /opt/agent-panel/backend/src/data/panel.db \
+sqlite3 /opt/agent-panel/backend/data/panel.db \
     ".backup '/backup/panel-$(date +\%Y\%m\%d).db'"
 find /backup -name 'panel-*.db' -mtime +7 -delete
 ```
@@ -456,7 +455,7 @@ curl http://127.0.0.1:8765/api/health | jq
 ### 10.2 日志位置
 
 ```
-~/.agent-panel/logs/panel-YYYY-MM-DD.log
+backend/data/logs/panel-YYYY-MM-DD.log
 ```
 
 日志格式：JSON（`LOG_JSON=true`）或文本（默认）。
@@ -522,7 +521,7 @@ rm -rf ~/.claude/projects/<project-hash>/<session-id>.jsonl
 日志里看到 `database is locked`：
 ```bash
 # 检查是否有遗留的连接
-lsof backend/src/data/panel.db    # macOS / Linux
+lsof backend/data/panel.db    # macOS / Linux
 # 或
 ps aux | grep -i "panel.db"
 ```
@@ -559,11 +558,11 @@ sudo systemctl restart agent-panel
 
 ```bash
 # 备份
-cp backend/src/data/panel.db backup-$(date +%Y%m%d).db
-cp -r backend/src/data/panel.db-* backup/
+cp backend/data/panel.db backup-$(date +%Y%m%d).db
+cp -r backend/data/panel.db-* backup/
 
 # 恢复
-cp backup-20260703.db backend/src/data/panel.db
+cp backup-20260703.db backend/data/panel.db
 sudo systemctl restart agent-panel
 ```
 
@@ -572,8 +571,8 @@ sudo systemctl restart agent-panel
 ```bash
 # ⚠️ 危险操作：会删除所有 task / message / agent 配置
 systemctl stop agent-panel
-rm -f backend/src/data/panel.db*
-# 首次启动会重新 seed 12 个预定义 agent
+rm -f backend/data/panel.db*
+# 首次启动会重新 seed 默认 profiles、groups 和 memberships
 systemctl start agent-panel
 ```
 
@@ -644,14 +643,14 @@ pnpm preview                                            # 预览 prod build
 npx tsc --noEmit                                        # 类型检查
 
 # 数据库
-sqlite3 backend/src/data/panel.db                       # CLI 客户端
-sqlite3 backend/src/data/panel.db ".schema"             # 看 schema
-sqlite3 backend/src/data/panel.db "SELECT * FROM events LIMIT 5"  # 查事件
+sqlite3 backend/data/panel.db                       # CLI 客户端
+sqlite3 backend/data/panel.db ".schema"             # 看 schema
+sqlite3 backend/data/panel.db "SELECT * FROM events LIMIT 5"  # 查事件
 
 # 调试
 tasklist | grep claude.exe                               # Windows 看 claude 进程
 lsof -i :8765                                           # 看端口占用
-tail -f ~/.agent-panel/logs/panel-*.log                 # 跟日志
+tail -f backend/data/logs/panel-*.log                   # 跟日志
 
 # Git
 git log --oneline | head -20                            # 看历史

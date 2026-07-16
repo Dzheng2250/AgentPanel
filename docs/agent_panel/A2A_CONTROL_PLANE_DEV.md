@@ -15,10 +15,12 @@ never accepted.
 
 ## Local Database
 
-Control Plane v1 intentionally has no migration from the prototype schema. Stop
-the backend and remove `backend/data/panel.db` before first use. Startup
-`create_all()` creates the new tables. Claude's local JSONL history is not
-deleted.
+Fresh installations can initialize explicitly with
+`cd backend && uv run python -m agent_panel.cli init`, or simply start the
+backend: application startup runs the same idempotent `create_all()` and seed
+flow. The project still has no general migration framework for arbitrary old
+prototype schemas; back up and rebuild an obsolete development database when a
+release note explicitly requires it. Claude's local JSONL history is not deleted.
 
 ## TDD Workflow
 

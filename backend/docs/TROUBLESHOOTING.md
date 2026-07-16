@@ -19,6 +19,23 @@ tail -f data/logs/panel-$(date +%Y-%m-%d).log
 
 ## 2. 常见症状 → 排查
 
+### 2.0 新环境无法初始化数据库
+
+从 `backend/` 执行：
+
+```powershell
+uv sync
+uv run python -m agent_panel.cli init
+```
+
+成功时会打印实际数据库路径，默认是 `backend/data/panel.db`。启动
+`uv run python -m agent_panel.main` 也会自动执行建表和 seed。如果失败，先检查：
+
+1. 当前代码是否包含 `src/agent_panel/cli.py`；
+2. `AGENT_PANEL_DATA_DIR` 指向的目录是否可写；
+3. 是否确实使用 `backend/.venv` 中由 `uv sync` 创建的环境；
+4. 旧数据库 schema 是否来自不兼容的原型版本。
+
 ### 2.1 启动报 "claude CLI not found"
 
 ```
