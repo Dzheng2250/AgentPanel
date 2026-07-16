@@ -31,12 +31,17 @@ def route_envelope(route_message: A2AMessage) -> dict[str, str | None]:
 async def build_conversation_history(
     session: AsyncSession,
     conversation_id: str,
+    *,
+    exclude_message_id: str | None = None,
 ) -> list[dict[str, str]]:
+    filters = [A2AMessage.conversation_id == conversation_id]
+    if exclude_message_id is not None:
+        filters.append(A2AMessage.id != exclude_message_id)
     rows = (
         (
             await session.execute(
                 select(A2AMessage)
-                .where(A2AMessage.conversation_id == conversation_id)
+                .where(*filters)
                 .order_by(A2AMessage.created_at.desc())
                 .limit(COORDINATOR_HISTORY_LIMIT)
             )
@@ -132,7 +137,9 @@ async def build_snapshot_content(
     }
     if is_coordinator:
         content["conversation_history"] = await build_conversation_history(
-            session, route_message.conversation_id
+            session,
+            route_message.conversation_id,
+            exclude_message_id=route_message.id,
         )
         content["collaboration"]["members"] = await build_group_roster(session, task.group_id)
     return content

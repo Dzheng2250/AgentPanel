@@ -42,6 +42,14 @@ DEFAULT_DEADLINE_MINUTES: int = 15
 #: coordinator's context snapshot.
 COORDINATOR_HISTORY_LIMIT: int = 10
 
+#: Maximum task-description length repeated as the authoritative anchor on
+#: continuation turns. Full text is included when a session is bootstrapped.
+COORDINATOR_TASK_ANCHOR_MAX_CHARS: int = 400
+
+#: Maximum per-member collaboration brief repeated on continuation turns.
+#: The full roster is included when a session is bootstrapped.
+COORDINATOR_MEMBER_ANCHOR_MAX_CHARS: int = 160
+
 #: Maximum length of a profile's collaboration_brief (truncated to fit
 #: the snapshot envelope).
 COLLAB_BRIEF_MAX_CHARS: int = 500

@@ -6,6 +6,10 @@ import json
 from typing import Any
 
 from agent_panel.control_plane.constants import COORDINATOR_PROFILE_ID, USER_PROFILE_ID
+from agent_panel.control_plane.policy import (
+    COORDINATOR_MEMBER_ANCHOR_MAX_CHARS,
+    COORDINATOR_TASK_ANCHOR_MAX_CHARS,
+)
 from agent_panel.control_plane.prompts import (
     COORDINATOR_REPAIR_COMPLETE_TASK_EXAMPLE,
     COORDINATOR_REPAIR_FORWARD_EXAMPLE,
@@ -78,7 +82,15 @@ def _quote_block(content: str) -> str:
     return "\n".join(f"> {line}" if line else ">" for line in lines)
 
 
-def _render_forward_targets(members: list[dict[str, Any]]) -> str:
+def _truncate(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1].rstrip() + "…"
+
+
+def _render_forward_targets(
+    members: list[dict[str, Any]], *, compact: bool = False
+) -> str:
     targets = [
         member
         for member in members
@@ -97,6 +109,8 @@ def _render_forward_targets(members: list[dict[str, Any]]) -> str:
             ", ".join(str(item) for item in capabilities) if capabilities else "未标注"
         )
         brief = _text(member.get("collaboration_brief"), "无补充描述")
+        if compact:
+            brief = _truncate(brief, COORDINATOR_MEMBER_ANCHOR_MAX_CHARS)
         lines.append(
             f"- `{profile_id}` — {display_name}；组内职责：{role_in_group}；"
             f"角色类型：{role}；能力：{capabilities_text}；说明：{brief}"
@@ -119,7 +133,13 @@ def _render_conversation_history(
     return "\n".join(lines)
 
 
-def build_wake_prompt(request: WakeRequest, run: AgentRun, snapshot: ContextSnapshot) -> str:
+def build_wake_prompt(
+    request: WakeRequest,
+    run: AgentRun,
+    snapshot: ContextSnapshot,
+    *,
+    include_recovery_context: bool = True,
+) -> str:
     del request  # Request identity is intentionally hidden from the LLM-visible work card.
     envelope = json.loads(snapshot.content_json)
     task = envelope.get("task") or {}
@@ -139,7 +159,10 @@ def build_wake_prompt(request: WakeRequest, run: AgentRun, snapshot: ContextSnap
         f"- 标题：{_text(task.get('title'))}",
     ]
     if task.get("description"):
-        sections.append(f"- 描述：{_text(task.get('description'))}")
+        description = _text(task.get("description"))
+        if not include_recovery_context:
+            description = _truncate(description, COORDINATOR_TASK_ANCHOR_MAX_CHARS)
+        sections.append(f"- 描述：{description}")
 
     sections.extend(
         [
@@ -161,18 +184,29 @@ def build_wake_prompt(request: WakeRequest, run: AgentRun, snapshot: ContextSnap
             [
                 "",
                 "## 可路由角色目录",
-                "如需 forward，`target_profile_id` 必须逐字复制以下列表中的一个值。不要使用显示名、别名或自然语言角色名。",
-                _render_forward_targets(members),
-                "",
-                "## 可选路由动作",
-                f"- reply：{COORDINATOR_ROUTING_OPTIONS_HELP['reply']}",
-                f"- ask_user：{COORDINATOR_ROUTING_OPTIONS_HELP['ask_user']}",
-                "- forward：转发给上方某一个 registered profile_id。",
-                "- complete_task：当前任务已完成或本轮没有合法下一步。",
-                "- pause_task：需要外部处理，暂时停止自动调度。",
-                "",
-                "## 最近对话上下文",
-                _render_conversation_history(envelope.get("conversation_history", []), members),
+                "`target_profile_id` 只能从下列 active 角色中选择：",
+                _render_forward_targets(members, compact=not include_recovery_context),
+            ]
+        )
+        if include_recovery_context:
+            sections.extend(
+                [
+                    "",
+                    "## 路由动作说明",
+                    f"- reply：{COORDINATOR_ROUTING_OPTIONS_HELP['reply']}",
+                    f"- ask_user：{COORDINATOR_ROUTING_OPTIONS_HELP['ask_user']}",
+                    "- forward：转发给上方某一个 registered profile_id。",
+                    "- complete_task：当前任务已完成或本轮没有合法下一步。",
+                    "- pause_task：需要外部处理，暂时停止自动调度。",
+                    "",
+                    "## Session 恢复上下文",
+                    _render_conversation_history(
+                        envelope.get("conversation_history", []), members
+                    ),
+                ]
+            )
+        sections.extend(
+            [
                 "",
                 "## 提交要求",
                 COORDINATOR_RESPONSE_CONTRACT,

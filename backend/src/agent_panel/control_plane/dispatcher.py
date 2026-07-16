@@ -282,7 +282,11 @@ class Dispatcher:
         prompt_version = hashlib.sha256(
             (profile.system_prompt + tool_contract_version).encode("utf-8")
         ).hexdigest()[:PROMPT_VERSION_HASH_PREFIX]
-        if binding.external_session_id and binding_metadata.get("prompt_version") == prompt_version:
+        is_session_continuation = bool(
+            binding.external_session_id
+            and binding_metadata.get("prompt_version") == prompt_version
+        )
+        if is_session_continuation:
             session_ref = await provider.restore_session(
                 ProviderSessionRef(
                     provider=binding.provider,
@@ -340,7 +344,12 @@ class Dispatcher:
             self._run_provider_turn(
                 provider,
                 session_ref,
-                self._build_prompt(request, run, snapshot),
+                self._build_prompt(
+                    request,
+                    run,
+                    snapshot,
+                    include_recovery_context=not is_session_continuation,
+                ),
                 runtime_tool,
                 context,
                 permission_policy,
@@ -703,5 +712,16 @@ class Dispatcher:
         return build_system_instruction(role_prompt)
 
     @staticmethod
-    def _build_prompt(request: WakeRequest, run: AgentRun, snapshot: ContextSnapshot) -> str:
-        return build_wake_prompt(request, run, snapshot)
+    def _build_prompt(
+        request: WakeRequest,
+        run: AgentRun,
+        snapshot: ContextSnapshot,
+        *,
+        include_recovery_context: bool = True,
+    ) -> str:
+        return build_wake_prompt(
+            request,
+            run,
+            snapshot,
+            include_recovery_context=include_recovery_context,
+        )

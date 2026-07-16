@@ -216,10 +216,11 @@ async def test_protocol_loop_hard_pauses_after_threshold(session_factory) -> Non
 
 
 @pytest.mark.asyncio
-async def test_coordinator_snapshot_history_trimmed_to_ten(session_factory) -> None:
-    """Bootstrap a task then inject 25 A2AMessages on the same conversation.
-    The next ``_create_run_and_request`` (called for any new wake) must
-    bundle at most 10 envelopes into the snapshot's ``conversation_history``.
+async def test_coordinator_snapshot_does_not_duplicate_current_inbound(session_factory) -> None:
+    """A new user conversation has no prior recovery history.
+
+    The current inbound is stored separately and must not be repeated in
+    ``conversation_history``.
     """
     service = ControlPlaneService(session_factory)
     initial_request_id = await service.bootstrap_task("task-1")
@@ -257,11 +258,8 @@ async def test_coordinator_snapshot_history_trimmed_to_ten(session_factory) -> N
 
         content = json.loads(snapshot.content_json)
         history = content.get("conversation_history", [])
-        assert len(history) <= 10, f"expected ≤10, got {len(history)}"
-        assert len(history) >= 1
-        # The last (most recent) message in the snapshot should match the
-        # latest insertion.
-        assert history[-1]["content"] == "continue"
+        assert history == []
+        assert all(item["message_id"] != new_request.route_message_id for item in history)
 
 
 @pytest.mark.asyncio
