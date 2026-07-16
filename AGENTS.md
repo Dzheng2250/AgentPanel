@@ -11,9 +11,9 @@ EditBoard is a local-first agent collaboration panel. The FastAPI backend lives 
 - `cd backend && uv run ruff check src/` checks Python style and imports.
 - `cd backend && uv run mypy src/` performs static type checking.
 - `cd backend && uv run pytest` runs the backend test suite.
-- `cd frontend && pnpm install` installs frontend dependencies.
-- `cd frontend && pnpm dev` starts Vite at `http://localhost:5173`.
-- `cd frontend && pnpm lint` runs TypeScript checking; `pnpm build` type-checks and creates the production bundle.
+- `cd frontend && npm install` installs frontend dependencies from `package-lock.json`.
+- `cd frontend && npm run dev` starts Vite at `http://localhost:5173`.
+- `cd frontend && npm run lint` runs TypeScript checking; `npm run build` type-checks and creates the production bundle.
 
 ## Coding Style & Naming Conventions
 
@@ -21,7 +21,7 @@ Use four spaces in Python, type annotations for public interfaces, and Ruff’s 
 
 ## Testing Guidelines
 
-Pytest and `pytest-asyncio` are configured with automatic async mode and discover tests from `backend/tests/`. Add focused files named `test_<feature>.py`, covering success, failure, and async persistence or routing behavior. The frontend currently has no test runner; at minimum, run `pnpm lint` and `pnpm build` for UI changes and document manual verification in the PR.
+Pytest and `pytest-asyncio` are configured with automatic async mode and discover tests from `backend/tests/`. Add focused files named `test_<feature>.py`, covering success, failure, and async persistence or routing behavior. The frontend currently has no test runner; at minimum, run `npm run lint` and `npm run build` for UI changes and document manual verification in the PR.
 
 ## Commit & Pull Request Guidelines
 

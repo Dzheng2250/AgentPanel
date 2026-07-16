@@ -241,8 +241,8 @@ uv run python -m agent_panel.scripts.run_mvp \
 **用户视角验收**：
 ```bash
 cd frontend
-pnpm install
-pnpm dev
+npm install
+npm run dev
 # 浏览器打开 http://localhost:5173
 # 看到 Dashboard 空状态
 ```

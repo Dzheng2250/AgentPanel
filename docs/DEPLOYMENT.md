@@ -32,7 +32,7 @@
 | **Python** | 3.11+ | 后端运行时 | `python --version` |
 | **uv** | 0.11+ | Python 包管理（比 pip 快 10-100x） | `uv --version` |
 | **Node.js** | 18+ | 前端构建 | `node --version` |
-| **npm** 或 **pnpm** | npm 9+ / pnpm 8+ | 前端包管理 | `pnpm --version` |
+| **npm** | 9+ | 前端包管理（仓库提交 `package-lock.json`） | `npm --version` |
 | **Claude Code CLI** | 最新版 | Agent runtime | `claude --version` |
 | **Git** | 2.30+ | Workspace 版本管理 | `git --version` |
 | **SQLite** | 3.40+ | 后端数据库（Python 自带 aiosqlite） | 内置 |
@@ -199,7 +199,7 @@ cp .env.example .env                 # 可选：改配置
 
 # 3. 前端
 cd ../frontend
-pnpm install                         # 或 npm install
+npm install
 ```
 
 ### 5.2 日常启动
@@ -213,7 +213,7 @@ uv run python -m agent_panel.main
 
 # 终端 2：前端
 cd frontend
-pnpm dev
+npm run dev
 # → http://localhost:5173
 
 # 终端 3（可选）：CLI demo
@@ -334,17 +334,17 @@ find /backup -name 'panel-*.db' -mtime +7 -delete
 ```bash
 # 1. 安装 Tauri
 cd frontend
-pnpm install -D @tauri-apps/cli @tauri-apps/api
-pnpm tauri init
+npm install -D @tauri-apps/cli @tauri-apps/api
+npx tauri init
 
 # 2. 配置 tauri.conf.json
 # - productName: "Agent Panel"
-# - beforeDevCommand: "pnpm dev"
-# - beforeBuildCommand: "pnpm build"
+# - beforeDevCommand: "npm run dev"
+# - beforeBuildCommand: "npm run build"
 # - mainBinaryName: "agent-panel"
 
 # 3. 打包
-pnpm tauri build
+npx tauri build
 # → frontend/src-tauri/target/release/agent-panel.exe
 ```
 
@@ -545,7 +545,7 @@ git pull
 
 # 2. 装新依赖
 cd backend && uv sync
-cd ../frontend && pnpm install
+cd ../frontend && npm install
 
 # 3. 跑 DB migration（v0.1 还没做 alembic，目前是 Base.metadata.create_all）
 # W2+ 会加 alembic
@@ -611,14 +611,14 @@ agent-panel/
 - [ ] Python 3.11+ 安装
 - [ ] uv 安装（`uv --version`）
 - [ ] Node.js 18+ 安装
-- [ ] pnpm / npm 安装
+- [ ] npm 安装（`npm --version`）
 - [ ] Claude Code CLI 安装（`claude --version`）
 - [ ] Claude Code 登录（`claude login` 或 `~/.claude/settings.json` 配 token）
 - [ ] 端口 8765 / 5173 未被占
 - [ ] 8765（后端）能出站到 LLM endpoint
 - [ ] `backend/.env` 创建（从 .env.example 复制）
 - [ ] `uv sync` 装后端依赖
-- [ ] `pnpm install` 装前端依赖
+- [ ] `npm install` 装前端依赖
 - [ ] `curl /api/health` 返回 ok
 - [ ] 浏览器打开 5173 看到 Dashboard
 
@@ -637,9 +637,9 @@ uv run ruff check src/                                 # lint
 
 # 前端
 cd frontend
-pnpm dev                                                # dev server
-pnpm build                                              # 生产 build
-pnpm preview                                            # 预览 prod build
+npm run dev                                             # dev server
+npm run build                                           # 生产 build
+npm run preview                                         # 预览 prod build
 npx tsc --noEmit                                        # 类型检查
 
 # 数据库

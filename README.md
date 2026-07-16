@@ -43,8 +43,8 @@ uv run python -m agent_panel.cli init
 
 ```bash
 cd frontend
-pnpm install
-pnpm dev
+npm install
+npm run dev
 # → http://localhost:5173
 ```
 

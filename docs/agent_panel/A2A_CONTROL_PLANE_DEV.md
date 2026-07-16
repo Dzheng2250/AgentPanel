@@ -42,7 +42,7 @@ uv run mypy src/agent_panel/control_plane
 uv run pytest
 ```
 
-Frontend verification uses `pnpm lint` and `pnpm build`.
+Frontend verification uses `npm run lint` and `npm run build`.
 
 ## Failure Diagnosis
 
