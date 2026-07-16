@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -18,6 +19,7 @@ from agent_panel.control_plane.constants import (
     ToolApprovalStatus,
     WakeRequestState,
 )
+from agent_panel.control_plane.policy import DEFAULT_DEADLINE_MINUTES
 from agent_panel.db.control_plane_models import (
     AgentRun,
     SessionBinding,
@@ -38,6 +40,10 @@ PROTOCOL_TOOL_NAMES = {"submit_turn_result", "mcp__editboard__submit_turn_result
 class ApprovalDecision:
     decision: str
     reason: str = ""
+
+
+def _execution_deadline() -> str:
+    return (datetime.now(UTC) + timedelta(minutes=DEFAULT_DEADLINE_MINUTES)).isoformat()
 
 
 class ToolApprovalService:
@@ -135,11 +141,55 @@ class ToolApprovalService:
 
         future = self._pending.get(approval_id)
         if future is not None and not future.done():
+            # The SDK callback is still alive. Restore the normal execution
+            # state before releasing it: the agent may submit immediately.
+            await self._resume_live_request(request_id)
             future.set_result(ApprovalDecision("allow" if approved else "deny", reason))
         else:
             await self._recover_lost_callback(request_id, approved=approved, reason=reason)
         await self._notify(task_id, approval_id, status)
         return {"id": approval_id, "status": status}
+
+    async def has_pending_approval(self, request_id: str) -> bool:
+        """Whether a timed-out provider turn is paused for a user decision.
+
+        An approval wait is not a provider error and must not consume a retry.
+        Check both durable records to avoid treating an already-decided approval
+        as a pause.
+        """
+
+        async with self.session_factory() as session:
+            request = await session.get(WakeRequest, request_id)
+            if request is None or request.status != WakeRequestState.APPROVAL_REQUIRED.value:
+                return False
+            approval = (
+                await session.execute(
+                    select(ToolApprovalRequest.id).where(
+                        ToolApprovalRequest.wake_request_id == request_id,
+                        ToolApprovalRequest.status == ToolApprovalStatus.PENDING.value,
+                    )
+                )
+            ).scalar_one_or_none()
+            return approval is not None
+
+    async def _resume_live_request(self, request_id: str | None) -> None:
+        """Restore the state expected by a still-connected SDK callback."""
+
+        if not request_id:
+            return
+        async with self.session_factory() as session, session.begin():
+            request = await session.get(WakeRequest, request_id)
+            if request is None or request.status != WakeRequestState.APPROVAL_REQUIRED.value:
+                return
+            run = await session.get(AgentRun, request.agent_run_id)
+            request.status = WakeRequestState.RUNNING.value
+            request.last_error_json = None
+            request.deadline_at = _execution_deadline()
+            request.updated_at = _utcnow()
+            if run is not None:
+                run.state = RunState.WORKING.value
+                run.status_reason = None
+                run.updated_at = _utcnow()
 
     async def _persist_pending_request(self, payload: dict[str, Any]) -> str:
         context = payload.get("execution_context") or {}
@@ -217,6 +267,9 @@ class ToolApprovalService:
             request.updated_at = _utcnow()
             if approved:
                 request.status = WakeRequestState.RETRY_PENDING.value
+                # The previous deadline applied to the provider turn that was
+                # canceled while waiting. A replay needs a new full window.
+                request.deadline_at = _execution_deadline()
                 request.last_error_json = json.dumps(
                     {"code": "tool_approval_approved_after_restart"}, ensure_ascii=False
                 )

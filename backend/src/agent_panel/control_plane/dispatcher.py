@@ -283,8 +283,7 @@ class Dispatcher:
             (profile.system_prompt + tool_contract_version).encode("utf-8")
         ).hexdigest()[:PROMPT_VERSION_HASH_PREFIX]
         is_session_continuation = bool(
-            binding.external_session_id
-            and binding_metadata.get("prompt_version") == prompt_version
+            binding.external_session_id and binding_metadata.get("prompt_version") == prompt_version
         )
         if is_session_continuation:
             session_ref = await provider.restore_session(
@@ -340,21 +339,20 @@ class Dispatcher:
             profile_id=profile.id,
             state_version=snapshot.state_version,
         )
-        submitted = await asyncio.wait_for(
-            self._run_provider_turn(
-                provider,
-                session_ref,
-                self._build_prompt(
-                    request,
-                    run,
-                    snapshot,
-                    include_recovery_context=not is_session_continuation,
-                ),
-                runtime_tool,
-                context,
-                permission_policy,
+        submitted = await self._run_turn_with_deadline(
+            request_id=request.id,
+            provider=provider,
+            session_ref=session_ref,
+            prompt=self._build_prompt(
+                request,
+                run,
+                snapshot,
+                include_recovery_context=not is_session_continuation,
             ),
-            timeout=self._remaining_seconds(request.deadline_at),
+            runtime_tool=runtime_tool,
+            context=context,
+            permission_policy=permission_policy,
+            deadline_at=request.deadline_at,
         )
         if not submitted:
             if await self._release_if_canceled(request.id, binding.id):
@@ -363,19 +361,56 @@ class Dispatcher:
                 request_row = await db.get(WakeRequest, request.id)
                 assert request_row is not None
                 request_row.repair_count += 1
-            submitted = await asyncio.wait_for(
+            submitted = await self._run_turn_with_deadline(
+                request_id=request.id,
+                provider=provider,
+                session_ref=session_ref,
+                prompt=self._protocol_repair_prompt(profile.id, snapshot),
+                runtime_tool=runtime_tool,
+                context=context,
+                permission_policy=permission_policy,
+                deadline_at=request.deadline_at,
+            )
+        if not submitted:
+            await self.mark_protocol_invalid(request.id)
+
+    async def _run_turn_with_deadline(
+        self,
+        *,
+        request_id: str,
+        provider: AgentProvider,
+        session_ref: ProviderSessionRef,
+        prompt: str,
+        runtime_tool: RuntimeTool,
+        context: TurnExecutionContext,
+        permission_policy: PermissionPolicy,
+        deadline_at: str,
+    ) -> bool:
+        """Run one SDK turn without misclassifying a user-approval pause.
+
+        ``can_use_tool`` blocks inside the provider until the frontend decides.
+        A normal turn deadline must cancel that in-process callback, but the
+        durable request remains ``approval_required`` and awaits a later user
+        decision; it is not a retryable provider failure.
+        """
+
+        try:
+            return await asyncio.wait_for(
                 self._run_provider_turn(
                     provider,
                     session_ref,
-                    self._protocol_repair_prompt(profile.id, snapshot),
+                    prompt,
                     runtime_tool,
                     context,
                     permission_policy,
                 ),
-                timeout=self._remaining_seconds(request.deadline_at),
+                timeout=self._remaining_seconds(deadline_at),
             )
-        if not submitted:
-            await self.mark_protocol_invalid(request.id)
+        except TimeoutError:
+            if await self.approvals.has_pending_approval(request_id):
+                log.info("wake request %s remains paused for tool approval", request_id)
+                return True
+            raise
 
     @staticmethod
     def _protocol_repair_prompt(profile_id: str, snapshot: ContextSnapshot) -> str:

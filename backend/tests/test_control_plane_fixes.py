@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
@@ -25,6 +27,7 @@ from agent_panel.db.control_plane_models import (
     SessionBinding,
     SessionOutput,
     TaskWorkflow,
+    ToolApprovalRequest,
     WakeRequest,
     WorkflowEvent,
 )
@@ -254,7 +257,6 @@ async def test_coordinator_snapshot_does_not_duplicate_current_inbound(session_f
         from agent_panel.db.control_plane_models import ContextSnapshot
 
         snapshot = await session.get(ContextSnapshot, new_request.context_snapshot_id)
-        import json
 
         content = json.loads(snapshot.content_json)
         history = content.get("conversation_history", [])
@@ -874,3 +876,107 @@ async def test_protocol_invalid_replay_uses_failed_route_message_instead_of_new_
     assert user_requests == []
     assert workflow is not None
     assert workflow.status == "active"
+
+
+@pytest.mark.asyncio
+async def test_tool_approval_timeout_pauses_without_consuming_dispatch_retry(
+    session_factory, monkeypatch
+) -> None:
+    """An unattended approval must remain actionable after the turn deadline."""
+
+    service = ControlPlaneService(session_factory)
+    request_id = await service.bootstrap_task("task-1")
+    async with session_factory() as session, session.begin():
+        request = await session.get(WakeRequest, request_id)
+        assert request is not None
+        request.status = "approval_required"
+        request.deadline_at = datetime.now(UTC).isoformat()
+        binding = await session.get(SessionBinding, request.target_session_binding_id)
+        assert binding is not None
+        binding.status = "running"
+        binding.current_request_id = request.id
+        session.add(
+            ToolApprovalRequest(
+                task_id=request.task_id,
+                wake_request_id=request.id,
+                agent_run_id=request.agent_run_id,
+                session_binding_id=binding.id,
+                profile_id="coordinator",
+                provider="claude-code",
+                tool_name="Bash",
+                tool_use_id="approval-timeout-test",
+                status="pending",
+            )
+        )
+
+    dispatcher = Dispatcher(session_factory, service)
+
+    async def wait_forever(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(dispatcher, "_run_provider_turn", wait_forever)
+    monkeypatch.setattr(dispatcher, "_remaining_seconds", lambda _deadline: 0.01)
+
+    paused = await dispatcher._run_turn_with_deadline(
+        request_id=request_id,
+        provider=None,  # type: ignore[arg-type]
+        session_ref=None,  # type: ignore[arg-type]
+        prompt="unused",
+        runtime_tool=None,  # type: ignore[arg-type]
+        context=None,  # type: ignore[arg-type]
+        permission_policy=None,  # type: ignore[arg-type]
+        deadline_at=datetime.now(UTC).isoformat(),
+    )
+
+    assert paused is True
+    async with session_factory() as session:
+        request = await session.get(WakeRequest, request_id)
+        assert request is not None
+        assert request.status == "approval_required"
+        assert request.attempt == 0
+
+
+@pytest.mark.asyncio
+async def test_approved_lost_tool_callback_requeues_with_fresh_deadline(session_factory) -> None:
+    """Approval after a timeout/restart must make the same request runnable again."""
+
+    service = ControlPlaneService(session_factory)
+    request_id = await service.bootstrap_task("task-1")
+    async with session_factory() as session, session.begin():
+        request = await session.get(WakeRequest, request_id)
+        assert request is not None
+        request.status = "approval_required"
+        request.deadline_at = datetime.now(UTC).isoformat()
+        binding = await session.get(SessionBinding, request.target_session_binding_id)
+        assert binding is not None
+        binding.status = "running"
+        binding.current_request_id = request.id
+        approval = ToolApprovalRequest(
+            task_id=request.task_id,
+            wake_request_id=request.id,
+            agent_run_id=request.agent_run_id,
+            session_binding_id=binding.id,
+            profile_id="coordinator",
+            provider="claude-code",
+            tool_name="Bash",
+            tool_use_id="approval-recovery-test",
+            status="pending",
+        )
+        session.add(approval)
+        await session.flush()
+        approval_id = approval.id
+
+    approvals = Dispatcher(session_factory, service).approvals
+    result = await approvals.decide(approval_id, approved=True, reason="reviewed")
+
+    assert result["status"] == "approved"
+    async with session_factory() as session:
+        request = await session.get(WakeRequest, request_id)
+        assert request is not None
+        binding = await session.get(SessionBinding, request.target_session_binding_id)
+        assert binding is not None
+        assert request.status == "retry_pending"
+        assert request.attempt == 0
+        assert datetime.fromisoformat(request.deadline_at) > datetime.now(UTC)
+        assert binding.status == "sleeping"
+        assert binding.current_request_id is None
