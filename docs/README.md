@@ -1,17 +1,22 @@
 # 文档索引
 
-> 完整产品 README 在仓库根目录：[../README.md](../README.md)
+> **当前实现与开发交接请先读：[PROJECT_HANDOFF.md](./PROJECT_HANDOFF.md)。**
+> 它明确区分已实现能力、兼容代码、历史设计和未来计划。
 >
-> 本目录是设计 + 参考文档。
+> 仓库根目录 [README.md](../README.md) 仍包含部分早期 Writer/Reviewer/WorkItem
+> 编排描述，仅适合作为产品与启动入口。
 
 ## 核心文档（按"先读哪个"排序）
 
-1. **[../README.md](../README.md)** — 项目入口、quick start、目录结构、用法
-2. **[REQUIREMENTS.md](./REQUIREMENTS.md)** — ⭐ 范围契约（做什么 / 不做什么）。**代码对齐的唯一依据**。
-3. **[PROMPT_FRAMEWORK.md](./PROMPT_FRAMEWORK.md)** — 角色定义 + 模板协议
-4. **[ARCHITECTURE.md](./ARCHITECTURE.md)** — 系统架构图、模块划分、状态机
-5. **[DATA_MODEL.md](./DATA_MODEL.md)** — DB schema、SQLAlchemy 模型
-6. **[API.md](./API.md)** — REST + WebSocket 接口契约
+1. **[PROJECT_HANDOFF.md](./PROJECT_HANDOFF.md)** — 当前实现总览、运行链路、代码地图、交接清单
+2. **[agent_panel/A2A_ARCHITECTURE.md](./agent_panel/A2A_ARCHITECTURE.md)** — 当前 A2A 架构专项说明
+3. **[agent_panel/A2A_API.md](./agent_panel/A2A_API.md)** — Control Plane 接口与协议
+4. **[agent_panel/A2A_DATA_MODEL.md](./agent_panel/A2A_DATA_MODEL.md)** — Control Plane 数据模型
+5. **[REQUIREMENTS.md](./REQUIREMENTS.md)** — 产品范围与早期需求依据
+6. **[PROMPT_FRAMEWORK.md](./PROMPT_FRAMEWORK.md)** — 角色定义与模板背景
+
+ARCHITECTURE.md、DATA_MODEL.md、API.md 主要描述早期直接编排模型；阅读前应先用
+PROJECT_HANDOFF.md 判断内容是否仍适用。
 
 ## 运维文档
 

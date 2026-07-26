@@ -2,6 +2,9 @@
 
 > 多本地 Agent 协作面板 · 单机 · 本地优先
 
+> 当前实现已切换为 Coordinator 中心路由式 A2A Control Plane。完整的现状说明、代码地图、
+> 能力边界与开发交接请阅读 [项目总览与交接手册](docs/PROJECT_HANDOFF.md)。
+
 打开浏览器 → 选工作路径 → 跟多个 Claude Code agent 群聊对齐需求 → 协作完成复杂任务。
 
 **架构特点**：

@@ -1,5 +1,11 @@
 # A2A Control Plane 实施交接文档
 
+> **文档状态：历史演进与修复记录。**
+>
+> 本文采用阶段性追加方式，包含已经被后续实现替代的描述。当前项目总览、真实运行链路、
+> 能力边界和接手清单请以 [项目总览与交接手册](../PROJECT_HANDOFF.md) 为入口；
+> 判断行为时始终以当前代码和测试为最终事实来源。
+
 ## 1. 交接范围
 
 本文覆盖当前工作区相对 `HEAD` 的全部未提交改动。核心目标是把原先由前端 `@角色`、旧 Router/Loop 和角色自行 handoff 驱动的流程，替换为可持久化、可恢复、可解释的 Coordinator 中心路由式 A2A Control Plane；同时完成 Provider 抽象、Claude Code RuntimeTool、Session 生命周期、前端诊断、日志和角色管理修复。
