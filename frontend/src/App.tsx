@@ -3,6 +3,8 @@ import { Dashboard } from './pages/Dashboard';
 import { TaskDetail } from './pages/TaskDetail';
 import { GroupManager } from './pages/GroupManager';
 import { Sidebar } from './components/layout/Sidebar';
+import { ToastHost } from './components/ui/ToastHost';
+import { ConfirmHost } from './components/ui/ConfirmHost';
 
 export default function App() {
   return (
@@ -16,6 +18,8 @@ export default function App() {
           <Route path="/groups" element={<GroupManager />} />
         </Routes>
       </main>
+      <ToastHost />
+      <ConfirmHost />
     </div>
   );
 }

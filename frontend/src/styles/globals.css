@@ -3,25 +3,38 @@
 @tailwind utilities;
 
 :root {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --amb-glow: rgba(245, 158, 11, 0.055);
+  --blue-glow: rgba(59, 130, 246, 0.05);
+
   font-size: 14px;
   line-height: 1.5;
-  color-scheme: light dark;
-  color: rgba(255, 255, 255, 0.87);
-  background-color: #0f172a;
+  color-scheme: dark;
+  color: #e2e8f0;
 }
 
 * {
   box-sizing: border-box;
 }
 
+/* 环境光 + 点阵图纸：左上暖琥珀、右下冷蓝、22px 细点阵 */
 body {
   margin: 0;
   min-height: 100vh;
+  background-color: #0b0f1a;
+  background-image:
+    radial-gradient(1100px 700px at 10% -10%, var(--amb-glow), transparent 62%),
+    radial-gradient(950px 680px at 106% 110%, var(--blue-glow), transparent 62%),
+    radial-gradient(rgba(148, 163, 184, 0.05) 1px, transparent 1.4px);
+  background-size: auto, auto, 22px 22px;
+  background-attachment: fixed;
 }
 
 #root {
   min-height: 100vh;
+}
+
+::selection {
+  background: rgba(245, 158, 11, 0.28);
 }
 
 /* 滚动条 */
@@ -33,35 +46,74 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(148, 163, 184, 0.14);
   border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
+  background: rgba(148, 163, 184, 0.26);
 }
 
-/* 通用类 */
-.btn {
-  @apply px-3 py-1.5 rounded text-sm font-medium transition-colors;
+:focus-visible {
+  outline: 2px solid rgba(245, 158, 11, 0.55);
+  outline-offset: 2px;
 }
-.btn-primary {
-  @apply bg-blue-600 text-white hover:bg-blue-700;
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-transparent
+      px-3 py-1.5 text-sm font-medium select-none
+      transition-all duration-150 active:scale-[.97]
+      disabled:opacity-45 disabled:pointer-events-none;
+  }
+  .btn-primary {
+    @apply bg-amber-500 text-ink-950 hover:bg-amber-400;
+    box-shadow: 0 2px 12px -4px rgba(245, 158, 11, 0.5);
+  }
+  .btn-secondary {
+    @apply bg-ink-800 text-slate-200 border-line hover:border-line-strong hover:bg-ink-700;
+  }
+  .btn-ghost {
+    @apply text-slate-300 hover:text-slate-100 hover:bg-white/[.05];
+  }
+  .btn-danger {
+    @apply bg-red-500/10 text-red-300 border-red-500/25 hover:bg-red-500/20 hover:border-red-500/40;
+  }
+  .input {
+    @apply w-full px-3 py-2 rounded-md bg-ink-800/80 border border-line text-sm text-slate-100
+      placeholder:text-slate-600 transition-colors
+      focus:outline-none focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20;
+  }
+  .card {
+    @apply bg-ink-850 border border-line rounded-lg;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+  .badge {
+    @apply inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium;
+  }
+  .code-block {
+    @apply bg-ink-950 border border-line rounded-md font-mono text-[11px] leading-relaxed text-slate-400;
+  }
+  .skeleton {
+    @apply rounded-md animate-shimmer;
+    background-image: linear-gradient(
+      90deg,
+      rgba(148, 163, 184, 0.06) 25%,
+      rgba(148, 163, 184, 0.13) 50%,
+      rgba(148, 163, 184, 0.06) 75%
+    );
+    background-size: 200% 100%;
+  }
+  .kbd {
+    @apply px-1 py-px rounded border border-line bg-ink-800 font-mono text-[10px] text-slate-400;
+  }
 }
-.btn-secondary {
-  @apply bg-slate-700 text-slate-200 hover:bg-slate-600;
-}
-.btn-ghost {
-  @apply text-slate-300 hover:bg-slate-800;
-}
-.btn-danger {
-  @apply bg-red-600 text-white hover:bg-red-700;
-}
-.input {
-  @apply w-full px-3 py-2 rounded bg-slate-800 border border-slate-700 text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500;
-}
-.card {
-  @apply bg-slate-900 border border-slate-800 rounded-lg p-4;
-}
-.badge {
-  @apply px-2 py-0.5 text-xs rounded-full;
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
