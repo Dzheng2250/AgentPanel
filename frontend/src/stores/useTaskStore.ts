@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Task, WorkItem, Message } from '../types';
+import type { Task, TaskStatus, WorkItem, Message } from '../types';
 import { api } from '../lib/api';
 
 interface TaskState {
@@ -17,6 +17,7 @@ interface TaskState {
   // WS-driven updates
   applyMessage: (msg: Message) => void;
   applyWorkItemStatus: (workItemId: string, status: WorkItem['status']) => void;
+  applyTaskStatus: (taskId: string, status: TaskStatus) => void;
 }
 
 export const useTaskStore = create<TaskState>((set, get) => ({
@@ -82,5 +83,19 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         },
       });
     }
+  },
+
+  applyTaskStatus: (taskId, status) => {
+    const { current, tasks } = get();
+    const inList = tasks.some(t => t.id === taskId);
+    set({
+      current:
+        current && current.task.id === taskId
+          ? { ...current, task: { ...current.task, status } }
+          : current,
+      tasks: inList
+        ? tasks.map(t => (t.id === taskId ? { ...t, status } : t))
+        : tasks,
+    });
   },
 }));

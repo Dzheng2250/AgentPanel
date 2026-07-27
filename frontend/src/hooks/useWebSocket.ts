@@ -1,11 +1,12 @@
 import { useEffect } from 'react';
 import { wsClient } from '../lib/ws';
 import { useTaskStore } from '../stores/useTaskStore';
-import type { Message, WorkItem } from '../types';
+import type { Message, TaskStatus, WorkItem } from '../types';
 
 export function useWebSocket() {
   const applyMessage = useTaskStore(s => s.applyMessage);
   const applyStatus = useTaskStore(s => s.applyWorkItemStatus);
+  const applyTaskStatus = useTaskStore(s => s.applyTaskStatus);
   const currentTaskId = useTaskStore(s => s.current?.task.id);
   const fetchOne = useTaskStore(s => s.fetchOne);
 
@@ -18,6 +19,9 @@ export function useWebSocket() {
           break;
         case 'work_item_status':
           applyStatus(msg.work_item_id, msg.status as WorkItem['status']);
+          break;
+        case 'task_status':
+          applyTaskStatus(msg.task_id, msg.status as TaskStatus);
           break;
         case 'commit_created':
           // 简化：刷新整个 task view
@@ -40,5 +44,5 @@ export function useWebSocket() {
       unsub();
       // 不要 stop，单例
     };
-  }, [applyMessage, applyStatus, currentTaskId, fetchOne]);
+  }, [applyMessage, applyStatus, applyTaskStatus, currentTaskId, fetchOne]);
 }

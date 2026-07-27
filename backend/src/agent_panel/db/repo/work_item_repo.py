@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_panel.core.ws_hub import broadcast_event
 from agent_panel.db.models import WorkItem
+
+#: 这些状态意味着任务正在被实际处理 —— 首次出现时把 task 从 pending 推到 in_progress
+_ACTIVE_WI_STATUSES = frozenset(
+    {"aligning", "planned", "executing", "reviewing", "summarizing", "replan"}
+)
 
 
 class WorkItemRepo:
@@ -51,6 +57,30 @@ class WorkItemRepo:
         if wi:
             wi.status = status
             await self.session.flush()
+            await broadcast_event(
+                {
+                    "type": "work_item_status",
+                    "task_id": wi.task_id,
+                    "work_item_id": work_item_id,
+                    "status": status,
+                }
+            )
+            await self._maybe_mark_task_in_progress(wi.task_id, status)
+
+    async def _maybe_mark_task_in_progress(self, task_id: str, wi_status: str) -> None:
+        """WI 首次进入活跃状态时，把仍为 pending 的 task 推到 in_progress。"""
+        if wi_status not in _ACTIVE_WI_STATUSES:
+            return
+        from agent_panel.db.models import Task, _utcnow
+
+        task = await self.session.get(Task, task_id)
+        if task is not None and task.status == "pending":
+            task.status = "in_progress"
+            task.updated_at = _utcnow()
+            await self.session.flush()
+            await broadcast_event(
+                {"type": "task_status", "task_id": task_id, "status": "in_progress"}
+            )
 
     async def set_writer(
         self,

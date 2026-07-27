@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_panel.db.models import Task, WorkItem
+from agent_panel.core.ws_hub import broadcast_event
+from agent_panel.db.models import Task
 
 
 class TaskRepo:
@@ -59,6 +60,9 @@ class TaskRepo:
             from agent_panel.db.models import _utcnow
             task.updated_at = _utcnow()
             await self.session.flush()
+            await broadcast_event(
+                {"type": "task_status", "task_id": task_id, "status": status}
+            )
 
     async def add_cost(self, task_id: str, cost_usd: float) -> None:
         task = await self.session.get(Task, task_id)

@@ -49,3 +49,15 @@ class WebSocketHub:
 
 # 全局单例
 ws_hub = WebSocketHub()
+
+
+async def broadcast_event(payload: dict[str, Any]) -> None:
+    """DB/orchestration 层的轻量事件广播：永不向上抛异常。
+
+    用于 repo 状态写入后通知前端（如 work_item_status / task_status）。
+    无活跃连接时为空操作；广播失败不得破坏调用方的 DB 事务。
+    """
+    try:
+        await ws_hub.broadcast(payload)
+    except Exception:
+        log.debug("event broadcast failed", exc_info=True)
