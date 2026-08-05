@@ -471,3 +471,48 @@ state transitions.
 ```
 
 `GET /tasks/{task_id}/control-plane` 额外返回 `task_agent_permissions` 与 `tool_approvals`。审批状态变更通过既有 `control_plane_updated` WebSocket 事件通知前端刷新。
+
+## 9. Provider 模型目录与任务角色模型 API
+
+### 9.1 Provider 模型目录
+
+- `GET /providers/{provider}/models`：返回 Provider 当前可选模型目录。
+- `GET /providers/{provider}/models?refresh=true`：跳过短期缓存并重新读取目录。
+
+Claude Code 的目录来自本地 SDK 初始化结果 `get_server_info()["models"]`。响应只包含模型字段，不包含或持久化 SDK 返回的账号、commands、agents 等其它信息。
+
+响应示例：
+
+```json
+{
+  "provider": "claude-code",
+  "models": [
+    {
+      "id": "sonnet",
+      "display_name": "Sonnet",
+      "description": "Claude Code 可用模型",
+      "is_default": false,
+      "capabilities": {}
+    }
+  ],
+  "fetched_at": "2026-07-27T12:00:00Z",
+  "stale": false
+}
+```
+
+目录刷新失败但存在旧缓存时可返回 `stale: true`；没有可用缓存时返回 `503`。不支持模型目录的 Provider 返回 `409`。第一版只有 `claude-code` 支持。
+
+### 9.2 任务角色模型
+
+- `GET /tasks/{task_id}/agent-models`：返回 Coordinator 与任务组 active 成员的模型配置。
+- `PATCH /tasks/{task_id}/agent-models/{profile_id}`：更新指定任务角色的模型。
+
+请求体：
+
+```json
+{ "model_id": "sonnet" }
+```
+
+`model_id` 必须来自当前 Provider 模型目录，不接受自由文本。Profile 必须是当前任务的 Coordinator 或 active 组成员。更新不会打断运行中的 Turn，从该角色的下一个 Turn 生效，并继续复用原 Provider Session。
+
+`GET /tasks/{task_id}/control-plane` 额外返回 `task_agent_models`；Session 与 Output 视图分别返回请求模型、活动模型和实际执行模型。模型配置变化复用 `control_plane_updated` WebSocket 事件通知前端刷新。

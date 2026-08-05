@@ -17,6 +17,7 @@ RuntimeEventType = Literal[
     "tool_finished",
     "usage",
     "approval_requested",
+    "model_observed",
     "result_submitted",
     "completed",
     "failed",
@@ -33,6 +34,26 @@ class ProviderCapabilities:
     usage_reporting: bool = False
     runtime_tools: bool = False
     session_titles: bool = False
+    model_catalog: bool = False
+    model_selection: bool = False
+    in_session_model_switch: bool = False
+
+
+@dataclass(frozen=True)
+class ProviderModel:
+    id: str
+    display_name: str
+    description: str = ""
+    is_default: bool = False
+    capabilities: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProviderModelCatalog:
+    provider: str
+    models: tuple[ProviderModel, ...]
+    fetched_at: str
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,6 +73,7 @@ class SessionCreateRequest:
     system_instruction: str = ""
     system_instruction_mode: SystemInstructionMode = "append_default"
     permission_policy: PermissionPolicy = field(default_factory=PermissionPolicy)
+    model_id: str | None = None
     provider_options: dict[str, Any] = field(default_factory=dict)
     runtime_tools: tuple[RuntimeTool, ...] = ()
 
@@ -99,6 +121,7 @@ class RuntimeTool:
 class TurnRequest:
     prompt: str
     permission_policy: PermissionPolicy = field(default_factory=PermissionPolicy)
+    model_id: str | None = None
     max_turns: int | None = None
     provider_options: dict[str, Any] = field(default_factory=dict)
     runtime_tools: tuple[RuntimeTool, ...] = ()

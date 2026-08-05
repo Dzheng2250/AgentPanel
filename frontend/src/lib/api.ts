@@ -1,7 +1,9 @@
 // REST API client
 
 import type {
-  Task, WorkItem, Message, AgentProfile, AgentGroup, HealthInfo, ControlPlaneView, ClaudePermissionMode, TaskAgentPermission, ToolApprovalRequestView,
+  Task, WorkItem, Message, AgentProfile, AgentGroup, HealthInfo, ControlPlaneView,
+  ClaudePermissionMode, TaskAgentPermission, TaskAgentModel, ProviderModelCatalog,
+  ToolApprovalRequestView,
 } from '../types';
 
 const BASE = '/api';
@@ -114,6 +116,16 @@ export const api = {
   updateAgentPermission: (taskId: string, profileId: string, permissionMode: ClaudePermissionMode) =>
     request<TaskAgentPermission>(`/tasks/${taskId}/agent-permissions/${profileId}`, {
       method: 'PATCH', body: JSON.stringify({ permission_mode: permissionMode }),
+    }),
+  getProviderModels: (provider: string, refresh = false) =>
+    request<ProviderModelCatalog>(
+      `/providers/${encodeURIComponent(provider)}/models${refresh ? '?refresh=true' : ''}`,
+    ),
+  getAgentModels: (taskId: string) =>
+    request<TaskAgentModel[]>(`/tasks/${taskId}/agent-models`),
+  updateAgentModel: (taskId: string, profileId: string, modelId: string) =>
+    request<TaskAgentModel>(`/tasks/${taskId}/agent-models/${profileId}`, {
+      method: 'PATCH', body: JSON.stringify({ model_id: modelId }),
     }),
   getToolApprovals: (taskId: string) =>
     request<ToolApprovalRequestView[]>(`/tasks/${taskId}/tool-approvals`),

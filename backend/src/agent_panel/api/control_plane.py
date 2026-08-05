@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_panel.backends import ProviderError, ProviderModelCatalog
+from agent_panel.control_plane.models import (
+    TaskAgentModelService,
+    ensure_task_agent_models,
+    list_task_agent_models,
+)
 from agent_panel.control_plane.permissions import (
     VALID_PERMISSION_MODES,
     ToolApprovalService,
@@ -24,6 +30,7 @@ from agent_panel.db.control_plane_models import (
     DispatchDecision,
     SessionBinding,
     SessionOutput,
+    TaskAgentModel,
     TaskAgentPermission,
     TaskWorkflow,
     ToolApprovalRequest,
@@ -36,6 +43,7 @@ from agent_panel.db.session import SessionLocal
 router = APIRouter()
 _service: ControlPlaneService | None = None
 _approval_service: ToolApprovalService | None = None
+_model_service = TaskAgentModelService(SessionLocal)
 
 
 def set_service(service: ControlPlaneService) -> None:
@@ -151,6 +159,8 @@ async def task_control_plane(task_id: str, session: AsyncSession = Depends(get_s
     )
     await ensure_task_agent_permissions(session, task_id)
     permissions = await list_task_agent_permissions(session, task_id)
+    await ensure_task_agent_models(session, task_id)
+    agent_models = await list_task_agent_models(session, task_id)
     approvals = (
         (
             await session.execute(
@@ -182,6 +192,8 @@ async def task_control_plane(task_id: str, session: AsyncSession = Depends(get_s
                 "failure_count": row.failure_count,
                 "total_cost_usd": row.total_cost_usd,
                 "last_active_at": row.last_active_at,
+                "requested_model_id": _json(row.metadata_json, {}).get("requested_model_id"),
+                "active_model_id": _json(row.metadata_json, {}).get("active_model_id"),
             }
             for row in bindings
         ],
@@ -210,6 +222,17 @@ async def task_control_plane(task_id: str, session: AsyncSession = Depends(get_s
                 "updated_at": row.updated_at,
             }
             for row in permissions
+        ],
+        "task_agent_models": [
+            {
+                "id": row.id,
+                "task_id": row.task_id,
+                "profile_id": row.agent_profile_id,
+                "provider": row.provider,
+                "model_id": row.model_id,
+                "updated_at": row.updated_at,
+            }
+            for row in agent_models
         ],
         "tool_approvals": [
             {
@@ -261,6 +284,8 @@ async def task_control_plane(task_id: str, session: AsyncSession = Depends(get_s
                 "raw_text": row.raw_text,
                 "cost_usd": row.cost_usd,
                 "duration_ms": row.duration_ms,
+                "requested_model_id": row.requested_model_id,
+                "actual_model_id": row.actual_model_id,
                 "created_at": row.created_at,
             }
             for row in outputs
@@ -323,6 +348,78 @@ async def task_control_plane(task_id: str, session: AsyncSession = Depends(get_s
             for row in events
         ],
     }
+
+
+def _catalog_out(catalog: ProviderModelCatalog) -> dict:
+    return {
+        "provider": catalog.provider,
+        "fetched_at": catalog.fetched_at,
+        "stale": catalog.stale,
+        "models": [
+            {
+                "id": item.id,
+                "display_name": item.display_name,
+                "description": item.description,
+                "is_default": item.is_default,
+                "capabilities": item.capabilities,
+            }
+            for item in catalog.models
+        ],
+    }
+
+
+def _model_out(row: TaskAgentModel) -> dict:
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "profile_id": row.agent_profile_id,
+        "provider": row.provider,
+        "model_id": row.model_id,
+        "updated_at": row.updated_at,
+    }
+
+
+@router.get("/providers/{provider}/models")
+async def list_provider_models(
+    provider: str,
+    refresh: bool = Query(default=False),
+):
+    try:
+        return _catalog_out(
+            await _model_service.list_provider_models(provider, force_refresh=refresh)
+        )
+    except ProviderError as exc:
+        status = 409 if exc.code == "unsupported_capability" else 503
+        raise HTTPException(status, str(exc)) from exc
+
+
+@router.get("/tasks/{task_id}/agent-models")
+async def list_agent_models(task_id: str):
+    try:
+        rows = await _model_service.ensure_task_models(task_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return [_model_out(row) for row in rows]
+
+
+class AgentModelBody(BaseModel):
+    model_id: str
+
+
+@router.patch("/tasks/{task_id}/agent-models/{profile_id}")
+async def update_agent_model(task_id: str, profile_id: str, body: AgentModelBody):
+    try:
+        row = await _model_service.set_model_id(task_id, profile_id, body.model_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except ProviderError as exc:
+        status = 409 if exc.code == "unsupported_capability" else 503
+        raise HTTPException(status, str(exc)) from exc
+    return _model_out(row)
 
 
 class PermissionModeBody(BaseModel):

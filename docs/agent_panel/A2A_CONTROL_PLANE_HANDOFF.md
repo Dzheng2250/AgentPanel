@@ -987,3 +987,27 @@ Claude Provider 接入 SDK `can_use_tool`：
 - 如果服务重启导致 callback 丢失，批准会把原 WakeRequest 标记为 `retry_pending`，由 Dispatcher 重新派发；拒绝则失败该请求。
 
 后续如果要做 LLM 自动审批，必须作为独立审批器接在 `ToolApprovalService` 之后，不能让业务角色审批自己的工具调用，也不能靠自然语言解析来决定权限。
+
+## 16. Claude Code 模型选择与动态切换
+
+本轮增加 Provider-neutral 模型目录和任务角色模型配置。模型是运行配置，不是 Coordinator 的路由字段；LLM 不生成或猜测模型 ID，Control Plane 只接受 Provider 目录中已登记的确定性选项。
+
+### 16.1 目录来源与隐私边界
+
+Claude Provider 创建不发送 Prompt 的临时 SDK Client，并从本地 Claude Code 初始化信息 `get_server_info()["models"]` 提取可选模型。实现只能读取并归一化 `models`，不得保存或返回 `account`、commands、agents 等其它字段，不调用 Anthropic `/v1/models`，也不要求额外 API Key。目录使用短期缓存；刷新失败时仅可返回明确标记 `stale` 的旧目录。
+
+### 16.2 配置与执行语义
+
+- 配置表为 `task_agent_models`，唯一键是 `(task_id, agent_profile_id)`。
+- 初始化覆盖唯一 Coordinator 和任务组内 active 成员。
+- 前端只能从动态目录选择，不能输入任意模型字符串。
+- Dispatcher 在 WakeRequest 开始时固定本轮 `model_id`。
+- 修改配置不打断正在执行的 Turn，从该角色下一个 Turn 生效。
+- Claude 已有 Session 使用 SDK `set_model()`；Session ID、SessionBinding 和历史均保持不变。
+- 新 Session 通过创建选项设置模型；`default` 清除显式模型覆盖。
+- 协议修复 Turn 必须沿用原 WakeRequest 的模型，避免同一请求中途改变运行条件。
+- `requested_model_id` 与 Provider 报告的 `actual_model_id` 分开记录，不得假定二者相同。
+
+### 16.3 Provider 能力边界
+
+通用契约新增 `ProviderModel`、`ProviderModelCatalog`、`list_models()` 以及 `model_catalog`、`model_selection`、`in_session_model_switch` 能力声明。第一版只有 `claude-code` 可用；Codex/OpenCode 骨架必须声明不支持，直到完成相同契约测试后才能在前端开放。

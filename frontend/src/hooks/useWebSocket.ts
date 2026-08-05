@@ -14,6 +14,9 @@ export function useWebSocket() {
     wsClient.start();
     const unsub = wsClient.onMessage((msg: any) => {
       switch (msg.type) {
+        case 'ws_connected':
+          if (currentTaskId) void fetchOne(currentTaskId);
+          break;
         case 'message_created':
           applyMessage(msg.message as Message);
           break;

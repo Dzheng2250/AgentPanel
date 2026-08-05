@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
-  Activity, AlertTriangle, Ban, Check, CheckCircle2, ChevronRight, Gauge, Layers,
-  Package, Route, Send, ShieldCheck, Zap,
+  Activity, AlertTriangle, Ban, Check, CheckCircle2, ChevronRight, Cpu, Gauge, Layers,
+  Package, RefreshCw, Route, Send, Zap,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useAgentStore } from '../../stores/useAgentStore';
@@ -10,6 +10,7 @@ import type {
   AgentRunView,
   ClaudePermissionMode,
   ControlPlaneView,
+  ProviderModelCatalog,
   ToolApprovalRequestView,
   WakeRequestView,
 } from '../../types';
@@ -73,6 +74,9 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [reply, setReply] = useState<Record<string, string>>({});
   const [approvalReason, setApprovalReason] = useState<Record<string, string>>({});
+  const [modelCatalogs, setModelCatalogs] = useState<Record<string, ProviderModelCatalog>>({});
+  const [modelCatalogLoading, setModelCatalogLoading] = useState<Record<string, boolean>>({});
+  const [modelCatalogErrors, setModelCatalogErrors] = useState<Record<string, string>>({});
 
   const profileName = useCallback((id: string) => {
     const profile = profiles.find(item => item.id === id);
@@ -128,6 +132,46 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
     }
   };
 
+  const loadModelCatalog = useCallback(async (provider: string, forceRefresh = false) => {
+    setModelCatalogLoading(current => ({ ...current, [provider]: true }));
+    try {
+      const catalog = await api.getProviderModels(provider, forceRefresh);
+      setModelCatalogs(current => ({ ...current, [provider]: catalog }));
+      setModelCatalogErrors(current => {
+        const next = { ...current };
+        delete next[provider];
+        return next;
+      });
+    } catch (cause: any) {
+      setModelCatalogErrors(current => ({ ...current, [provider]: cause.message }));
+      if (forceRefresh) toast.error(`刷新 ${provider} 模型目录失败: ${cause.message}`);
+    } finally {
+      setModelCatalogLoading(current => ({ ...current, [provider]: false }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!view) return;
+    const providers = new Set([
+      ...view.task_agent_permissions.map(item => item.provider),
+      ...(view.task_agent_models || []).map(item => item.provider),
+    ]);
+    providers.forEach(provider => {
+      if (!modelCatalogs[provider] && !modelCatalogLoading[provider] && !modelCatalogErrors[provider]) {
+        void loadModelCatalog(provider);
+      }
+    });
+  }, [view, modelCatalogs, modelCatalogLoading, modelCatalogErrors, loadModelCatalog]);
+
+  const updateModel = async (profileId: string, modelId: string) => {
+    try {
+      await api.updateAgentModel(taskId, profileId, modelId);
+      await refresh();
+      toast.success('模型配置已更新，将在下个 Turn 生效');
+    } catch (cause: any) {
+      toast.error(`更新模型失败: ${cause.message}`);
+    }
+  };
   const decideApproval = async (approval: ToolApprovalRequestView, approved: boolean) => {
     try {
       const reason = approvalReason[approval.id] || '';
@@ -176,13 +220,26 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
       </CpSection>
 
       <CpSection
-        icon={<ShieldCheck size={13} />}
-        title="角色权限"
+        icon={<Cpu size={13} />}
+        title="角色运行配置"
         count={view.task_agent_permissions.length}
       >
         <div className="space-y-2">
           {view.task_agent_permissions.map(permission => {
             const p = profileOf(permission.profile_id);
+            const modelConfig = (view.task_agent_models || []).find(
+              item => item.profile_id === permission.profile_id,
+            );
+            const catalog = modelCatalogs[permission.provider];
+            const binding = view.session_bindings.find(
+              item => item.profile_id === permission.profile_id,
+            );
+            const requestedModel = binding?.requested_model_id || modelConfig?.model_id;
+            const activeModel = binding?.active_model_id;
+            const configuredModelInCatalog = catalog?.models.some(
+              model => model.id === modelConfig?.model_id,
+            );
+            const catalogError = modelCatalogErrors[permission.provider];
             return (
               <div
                 key={permission.id}
@@ -193,27 +250,78 @@ export function ControlPlanePanel({ taskId }: { taskId: string }) {
                   <span>{p?.avatar_emoji || '🤖'}</span>
                   <span className="truncate">{profileName(permission.profile_id)}</span>
                 </div>
-                <select
-                  className="input text-xs py-1.5"
-                  value={permission.permission_mode}
-                  onChange={event => updateMode(
-                    permission.profile_id,
-                    event.target.value as ClaudePermissionMode,
-                  )}
-                >
-                  {PERMISSION_MODES.map(mode => (
-                    <option key={mode.value} value={mode.value}>{mode.label}</option>
-                  ))}
-                </select>
-                <div className="mt-1 font-mono text-[10px] text-slate-600">
-                  provider: {permission.provider}
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] uppercase tracking-wider text-slate-500">
+                      模型
+                    </span>
+                    <select
+                      className="input text-xs py-1.5"
+                      value={modelConfig?.model_id || ''}
+                      disabled={!catalog || modelCatalogLoading[permission.provider]}
+                      onChange={event => updateModel(permission.profile_id, event.target.value)}
+                    >
+                      {!catalog && <option value="">正在加载模型…</option>}
+                      {catalog && modelConfig?.model_id && !configuredModelInCatalog && (
+                        <option value={modelConfig.model_id} disabled>
+                          {modelConfig.model_id}（当前配置，不在模型目录）
+                        </option>
+                      )}
+                      {catalog?.models.map(model => (
+                        <option key={model.id} value={model.id}>
+                          {model.display_name}{model.is_default ? '（默认）' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] uppercase tracking-wider text-slate-500">
+                      权限模式
+                    </span>
+                    <select
+                      className="input text-xs py-1.5"
+                      value={permission.permission_mode}
+                      onChange={event => updateMode(
+                        permission.profile_id,
+                        event.target.value as ClaudePermissionMode,
+                      )}
+                    >
+                      {PERMISSION_MODES.map(mode => (
+                        <option key={mode.value} value={mode.value}>{mode.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <div className="mt-2 flex items-start justify-between gap-2">
+                  <div className="min-w-0 font-mono text-[10px] leading-4 text-slate-600">
+                    <div>provider: {permission.provider}</div>
+                    <div>requested: {requestedModel || 'default'}</div>
+                    <div>active: {activeModel || (binding ? '待确认' : '尚无 Session')}</div>
+                    {requestedModel && activeModel && requestedModel !== activeModel && (
+                      <div className="text-amber-400/80">模型变更将在下个 Turn 生效</div>
+                    )}
+                    {catalog?.stale && <div className="text-amber-400/80">正在使用过期模型目录</div>}
+                    {catalogError && <div className="break-all text-red-400/80">{catalogError}</div>}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost shrink-0 px-2 py-1 text-[10px]"
+                    disabled={modelCatalogLoading[permission.provider]}
+                    onClick={() => loadModelCatalog(permission.provider, true)}
+                    title="从本地 Claude Code 刷新可用模型"
+                  >
+                    <RefreshCw
+                      size={11}
+                      className={modelCatalogLoading[permission.provider] ? 'animate-spin' : ''}
+                    />
+                    刷新
+                  </button>
                 </div>
               </div>
             );
           })}
         </div>
       </CpSection>
-
       <CpSection icon={<Activity size={13} />} title="待审批工具调用" count={pendingApprovals.length}>
         {pendingApprovals.length === 0 ? (
           <Empty>暂无待审批工具调用</Empty>

@@ -189,6 +189,8 @@ class SessionOutput(Base):
     validation_errors_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    requested_model_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actual_model_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
 
 
@@ -248,6 +250,23 @@ class TaskAgentPermission(Base):
     )
     provider: Mapped[str] = mapped_column(Text, nullable=False)
     permission_mode: Mapped[str] = mapped_column(Text, nullable=False, default="default")
+    created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
+    updated_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
+
+
+class TaskAgentModel(Base):
+    __tablename__ = "task_agent_models"
+    __table_args__ = (UniqueConstraint("task_id", "agent_profile_id"),)
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True, default=_uuid)
+    task_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    agent_profile_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("agent_profiles.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    model_id: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
     updated_at: Mapped[str] = mapped_column(Text, nullable=False, default=_utcnow)
 

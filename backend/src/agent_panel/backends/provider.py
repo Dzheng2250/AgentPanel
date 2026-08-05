@@ -9,6 +9,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 from agent_panel.backends.types import (
     ProviderCapabilities,
     ProviderError,
+    ProviderModelCatalog,
     ProviderSessionRef,
     RuntimeEvent,
     SessionCreateRequest,
@@ -23,6 +24,8 @@ class AgentProvider(Protocol):
     def capabilities(self) -> ProviderCapabilities: ...
 
     async def health_check(self) -> bool: ...
+
+    async def list_models(self, *, force_refresh: bool = False) -> ProviderModelCatalog: ...
 
     async def create_session(self, request: SessionCreateRequest) -> ProviderSessionRef: ...
 

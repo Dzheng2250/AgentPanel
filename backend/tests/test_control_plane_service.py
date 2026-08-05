@@ -100,10 +100,47 @@ async def test_bootstrap_is_idempotent_and_creates_coordinator_request(session_f
     async with session_factory() as session:
         requests = (await session.execute(select(WakeRequest))).scalars().all()
         runs = (await session.execute(select(AgentRun))).scalars().all()
+        task = await session.get(Task, "task-1")
     assert len(requests) == 1
     assert requests[0].status == "pending"
     assert runs[0].agent_profile_id == "coordinator"
+    assert task is not None
+    assert task.status == "in_progress"
+@pytest.mark.asyncio
+async def test_reconcile_repairs_pending_task_with_active_workflow(session_factory) -> None:
+    service = ControlPlaneService(session_factory)
+    await service.bootstrap_task("task-1")
+    async with session_factory() as session, session.begin():
+        task = await session.get(Task, "task-1")
+        assert task is not None
+        task.status = "pending"
 
+    assert await service.reconcile_task_statuses() == 1
+
+    async with session_factory() as session:
+        task = await session.get(Task, "task-1")
+    assert task is not None
+    assert task.status == "in_progress"
+
+@pytest.mark.asyncio
+async def test_dispatch_notification_projects_current_task_status(session_factory) -> None:
+    service = ControlPlaneService(session_factory)
+    request_id = await service.bootstrap_task("task-1")
+    events: list[dict] = []
+
+    async def sink(event: dict) -> None:
+        events.append(event)
+
+    dispatcher = Dispatcher(session_factory, service, event_sink=sink)
+    await dispatcher._notify(request_id)
+
+    assert events[0] == {
+        "type": "task_status",
+        "task_id": "task-1",
+        "status": "in_progress",
+    }
+    assert events[1]["type"] == "control_plane_updated"
+    assert events[1]["task_id"] == "task-1"
 
 @pytest.mark.asyncio
 async def test_bootstrap_eagerly_registers_bindings_for_active_group_members(

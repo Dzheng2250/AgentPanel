@@ -68,6 +68,7 @@ export function TaskDetail() {
       await api.postMessage({
         task_id: taskId, type: 'instruction', content, mentions,
       });
+      await fetchOne(taskId);
       setContent(''); setMentions([]);
     } catch (e: any) {
       toast.error(`发送失败: ${e.message}`);

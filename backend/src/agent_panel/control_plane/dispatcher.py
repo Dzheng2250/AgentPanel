@@ -31,6 +31,7 @@ from agent_panel.control_plane.constants import (
     WorkflowEventType,
     WorkflowState,
 )
+from agent_panel.control_plane.models import TaskAgentModelService
 from agent_panel.control_plane.permissions import ToolApprovalService
 from agent_panel.control_plane.policy import (
     DEFAULT_LEASE_SECONDS,
@@ -84,6 +85,7 @@ class Dispatcher:
         self.worker_id = worker_id or f"worker-{uuid4()}"
         self.event_sink = event_sink
         self.approvals = ToolApprovalService(session_factory, event_sink=event_sink)
+        self.models = TaskAgentModelService(session_factory)
         self._providers: dict[str, AgentProvider] = {}
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -91,6 +93,7 @@ class Dispatcher:
 
     async def start(self) -> None:
         await self.reconcile_unbootstrapped_tasks()
+        await self.service.reconcile_task_statuses()
         await self.reconcile_legacy_routes()
         await self.reconcile_session_ledger()
         await self.recover_expired_leases()
@@ -128,6 +131,15 @@ class Dispatcher:
         async with self.session_factory() as session:
             request = await session.get(WakeRequest, request_id)
             if request is not None:
+                task = await session.get(Task, request.task_id)
+                if task is not None:
+                    await self.event_sink(
+                        {
+                            "type": "task_status",
+                            "task_id": task.id,
+                            "status": task.status,
+                        }
+                    )
                 await self.event_sink(
                     {
                         "type": "control_plane_updated",
@@ -277,6 +289,7 @@ class Dispatcher:
         provider = self._providers.setdefault(binding.provider, get_provider(binding.provider))
         runtime_tool = self._submission_tool(profile.id, snapshot)
         permission_policy = await self._permission_policy(request.task_id, profile.id)
+        model_id = await self.models.get_model_id(request.task_id, profile.id)
         binding_metadata = json.loads(binding.metadata_json or "{}")
         tool_contract_version = TOOL_CONTRACT_VERSION
         prompt_version = hashlib.sha256(
@@ -292,7 +305,11 @@ class Dispatcher:
                     external_id=binding.external_session_id,
                     profile_id=binding.agent_profile_id,
                     cwd=binding.cwd,
-                    metadata=binding_metadata,
+                    metadata={
+                        **binding_metadata,
+                        "model_id": model_id,
+                        "requested_model_id": model_id,
+                    },
                 )
             )
         else:
@@ -317,6 +334,7 @@ class Dispatcher:
                     ),
                     system_instruction=self._system_instruction(profile.system_prompt),
                     permission_policy=permission_policy,
+                    model_id=model_id,
                     provider_options=json.loads(profile.backend_config_json or "{}"),
                     runtime_tools=(runtime_tool,),
                 )
@@ -326,9 +344,27 @@ class Dispatcher:
                 assert row is not None
                 row.external_session_id = session_ref.external_id
                 row.metadata_json = json.dumps(
-                    {**session_ref.metadata, "prompt_version": prompt_version}
+                    {
+                        **session_ref.metadata,
+                        "prompt_version": prompt_version,
+                        "requested_model_id": model_id,
+                    }
                 )
 
+        session_ref = ProviderSessionRef(
+            provider=session_ref.provider,
+            external_id=session_ref.external_id,
+            profile_id=session_ref.profile_id,
+            cwd=session_ref.cwd,
+            metadata={**session_ref.metadata, "requested_model_id": model_id},
+        )
+        async with self.session_factory() as db, db.begin():
+            row = await db.get(SessionBinding, binding.id)
+            assert row is not None
+            metadata = json.loads(row.metadata_json or "{}")
+            row.metadata_json = json.dumps(
+                {**metadata, **session_ref.metadata, "requested_model_id": model_id}
+            )
         await self._sync_agent_session(binding, session_ref)
         await self._mark_running(request.id, binding.id, run.id)
         context = TurnExecutionContext(
@@ -352,6 +388,7 @@ class Dispatcher:
             runtime_tool=runtime_tool,
             context=context,
             permission_policy=permission_policy,
+            model_id=model_id,
             deadline_at=request.deadline_at,
         )
         if not submitted:
@@ -369,6 +406,7 @@ class Dispatcher:
                 runtime_tool=runtime_tool,
                 context=context,
                 permission_policy=permission_policy,
+                model_id=model_id,
                 deadline_at=request.deadline_at,
             )
         if not submitted:
@@ -385,6 +423,7 @@ class Dispatcher:
         context: TurnExecutionContext,
         permission_policy: PermissionPolicy,
         deadline_at: str,
+        model_id: str = "default",
     ) -> bool:
         """Run one SDK turn without misclassifying a user-approval pause.
 
@@ -403,6 +442,7 @@ class Dispatcher:
                     runtime_tool,
                     context,
                     permission_policy,
+                    model_id,
                 ),
                 timeout=self._remaining_seconds(deadline_at),
             )
@@ -531,21 +571,26 @@ class Dispatcher:
         runtime_tool: RuntimeTool,
         context: TurnExecutionContext,
         permission_policy: PermissionPolicy,
+        model_id: str,
     ) -> bool:
         submitted = False
         raw: list[str] = []
         terminal: dict = {}
+        actual_model_id: str | None = None
         async for event in provider.run_turn(
             session_ref,
             TurnRequest(
                 prompt=prompt,
                 permission_policy=permission_policy,
+                model_id=model_id,
                 runtime_tools=(runtime_tool,),
                 execution_context=context,
             ),
         ):
             if event.type == "text_delta" and event.data:
                 raw.append(str(event.data))
+            elif event.type == "model_observed":
+                actual_model_id = str((event.data or {}).get("model_id") or "") or None
             elif event.type == "result_submitted":
                 submitted = bool((event.data or {}).get("accepted"))
             elif event.type in {"completed", "failed"}:
@@ -556,11 +601,20 @@ class Dispatcher:
                 raw_text="".join(raw),
                 cost_usd=float(terminal.get("total_cost_usd") or 0),
                 duration_ms=int(terminal.get("duration_ms") or 0),
+                requested_model_id=model_id,
+                actual_model_id=actual_model_id or terminal.get("actual_model_id"),
             )
         return submitted
 
     async def _update_telemetry(
-        self, request_id: str, *, raw_text: str, cost_usd: float, duration_ms: int
+        self,
+        request_id: str,
+        *,
+        raw_text: str,
+        cost_usd: float,
+        duration_ms: int,
+        requested_model_id: str,
+        actual_model_id: str | None,
     ) -> None:
         async with self.session_factory() as session, session.begin():
             output = (
@@ -572,6 +626,35 @@ class Dispatcher:
                 output.raw_text = raw_text
                 output.cost_usd = cost_usd
                 output.duration_ms = duration_ms
+                output.requested_model_id = requested_model_id
+                output.actual_model_id = actual_model_id
+                binding = await session.get(SessionBinding, output.session_binding_id)
+                if binding is not None:
+                    metadata = json.loads(binding.metadata_json or "{}")
+                    binding.metadata_json = json.dumps(
+                        {
+                            **metadata,
+                            "requested_model_id": requested_model_id,
+                            "active_model_id": actual_model_id or requested_model_id,
+                        }
+                    )
+                    if binding.external_session_id:
+                        provider_session = (
+                            await session.execute(
+                                select(AgentSession).where(
+                                    AgentSession.session_id == binding.external_session_id
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if provider_session is not None:
+                            ledger_metadata = json.loads(provider_session.metadata_json or "{}")
+                            provider_session.metadata_json = json.dumps(
+                                {
+                                    **ledger_metadata,
+                                    "requested_model_id": requested_model_id,
+                                    "active_model_id": actual_model_id or requested_model_id,
+                                }
+                            )
                 binding = await session.get(SessionBinding, output.session_binding_id)
                 if binding is not None and binding.external_session_id:
                     provider_session = (

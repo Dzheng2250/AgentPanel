@@ -53,6 +53,7 @@ export class WSClient {
     this.ws.onopen = () => {
       this.retryDelay = 1000;
       this.send({ type: 'subscribe_all' });
+      for (const handler of this.handlers) handler({ type: 'ws_connected' });
     };
     this.ws.onmessage = (ev) => {
       try {

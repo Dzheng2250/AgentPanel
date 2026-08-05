@@ -549,3 +549,20 @@ Session naming is a provider capability, not a Claude-specific Control Plane con
 Control Plane 不限制 Claude Code 原生工具集合，只在 Provider 层追加 EditBoard MCP server。每个任务内的角色都有独立的 `permission_mode`，由任务详情页设置并在 Dispatcher 创建 `TurnRequest` 时传给 Claude Code SDK。支持值保持 Claude Code 原生枚举：`default`、`acceptEdits`、`plan`、`auto`、`dontAsk`、`bypassPermissions`。
 
 当 Claude Code 通过 SDK `can_use_tool` 请求工具审批时，协议工具 `mcp__editboard__submit_turn_result` 直接放行；其它工具调用被记录为 `tool_approval_requests`，当前 `WakeRequest` 进入 `approval_required`，前端展示角色、工具名和参数供用户批准或拒绝。若服务重启导致 SDK 回调丢失，批准后同一 `WakeRequest` 会进入 `retry_pending`，由 Dispatcher 重新派发同一个任务上下文。
+
+## Claude Code 模型目录与 Session 内切换（实现态）
+
+模型选择是 Provider 能力，不属于 Coordinator 的语义路由职责。通用 Provider 契约通过 `ProviderModelCatalog`、`ProviderCapabilities.model_catalog/model_selection/in_session_model_switch` 和 `list_models()` 暴露能力；当前只有 `claude-code` 实现。
+
+Claude Provider 使用一个不发送 Prompt 的临时 SDK Client，从本地 Claude Code 初始化结果 `get_server_info()["models"]` 读取当前环境实际可选的模型。Provider **只提取 `models`**；`account`、commands、agents 等其它初始化信息不会保存、记录或返回前端，也不会调用 Anthropic `/v1/models`。
+
+模型配置作用域固定为“任务 × 角色”，与 `(task_id, profile_id)` 的 SessionBinding 对齐。Dispatcher 在领取 WakeRequest 后读取配置，并为该次 Turn 固定 `model_id`：
+
+- 正在运行的 Turn 不会被设置变更打断；
+- 修改配置从该角色的下一个 Turn 生效；
+- 协议修复 Turn 沿用原 WakeRequest 已固定的模型；
+- 已有 Claude Session 调用 SDK `set_model()`，不会创建新 Session，也不会清空历史；
+- 新 Session 在创建选项中携带模型；
+- `default` 表示清除显式覆盖，交由 Claude Code 选择默认模型。
+
+Session 账本记录请求模型和当前活动模型，SessionOutput 同时记录 `requested_model_id` 与 Provider 实际报告的 `actual_model_id`。两者必须区分，以便审计别名、网关映射或 Provider 路由造成的差异。

@@ -455,3 +455,28 @@ SessionOutput `wake_request_id` provide idempotency.
 Claude Code SDK `can_use_tool` 触发的持久化审批请求。记录 `task_id`、`wake_request_id`、`agent_run_id`、`session_binding_id`、`profile_id`、`tool_name`、`tool_input_json`、`tool_use_id`、`permission_context_json`、`status`、审批原因和时间戳。唯一约束为 `(wake_request_id, tool_use_id)`，避免同一次工具调用重复生成审批卡片。
 
 新增 WakeRequest 状态：`approval_required`。该状态表示 Provider turn 正等待用户审批，不参与 `lease_next()`。若审批回调仍在进程内，用户决定会直接返回 SDK；若回调已因重启丢失，批准会把 WakeRequest 放回 `retry_pending`，拒绝会标记失败。
+
+## 10. 任务角色模型配置与执行模型
+
+### `task_agent_models`
+
+保存“任务 × 角色”的 Provider 模型选择：
+
+| 字段 | 含义 |
+|---|---|
+| `task_id` | 所属任务 |
+| `agent_profile_id` | Coordinator 或任务组 active 角色 |
+| `provider` | Provider 标识；第一版为 `claude-code` |
+| `model_id` | Provider 模型目录中的确定性 ID；`default` 表示不覆盖 Provider 默认值 |
+| `updated_at` | 最近修改时间 |
+
+唯一约束为 `(task_id, agent_profile_id)`。该配置不修改全局 `agent_profiles`。新任务初始化值依次取 AgentProfile 的 Provider 配置、服务默认模型、Provider 默认值。
+
+### Session 与 Output 模型字段
+
+- `session_bindings` / `agent_sessions.metadata_json` 记录 `requested_model_id` 和 `active_model_id`，用于恢复 Session 后重新应用任务配置。
+- `session_outputs` 记录 `requested_model_id` 与 `actual_model_id`。前者是该 WakeRequest 开始时固定的配置，后者来自 Provider 运行时事件。
+- 更新 `task_agent_models` 不修改已运行 WakeRequest；协议修复继续使用该请求固定的模型。
+- 模型切换不会生成新的 SessionBinding 或 Provider Session，只改变下一个 Turn 的执行模型。
+
+Claude 模型目录不持久化 SDK 初始化结果本身。缓存只保存从 `get_server_info()["models"]` 归一化出的模型条目，账号和其它初始化信息必须在 Provider 边界丢弃。

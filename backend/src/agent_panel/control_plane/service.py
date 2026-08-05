@@ -96,6 +96,30 @@ class ControlPlaneService:
             return await self._bootstrap_task_in_session(
                 owned_session, task_id, coordinator_profile_id
             )
+    async def reconcile_task_statuses(self) -> int:
+        """Repair stale public task projections for active workflows."""
+        async with self.session_factory() as session, session.begin():
+            tasks = (
+                await session.execute(
+                    select(Task)
+                    .join(TaskWorkflow, TaskWorkflow.task_id == Task.id)
+                    .where(
+                        Task.status == "pending",
+                        TaskWorkflow.status.in_(
+                            {
+                                WorkflowState.ACTIVE.value,
+                                WorkflowState.ROUTING.value,
+                            }
+                        ),
+                    )
+                )
+            ).scalars()
+            repaired = 0
+            for task in tasks:
+                task.status = TaskState.IN_PROGRESS.value
+                task.updated_at = _utcnow()
+                repaired += 1
+            return repaired
 
     async def _bootstrap_task_in_session(
         self,
@@ -155,6 +179,11 @@ class ControlPlaneService:
             raise ControlPlaneError(ControlPlaneErrorCode.TASK_NOT_FOUND.value)
         if profile is None or not profile.is_active:
             raise ControlPlaneError(ControlPlaneErrorCode.COORDINATOR_UNAVAILABLE.value)
+        # Creating the first durable WakeRequest means work has started. Keep the
+        # public Task projection aligned with the authoritative workflow.
+        if task.status == "pending":
+            task.status = TaskState.IN_PROGRESS.value
+            task.updated_at = _utcnow()
         workflow = TaskWorkflow(task_id=task_id)
         session.add(workflow)
         inbound = A2AMessage(
@@ -995,8 +1024,12 @@ class ControlPlaneService:
                         coordinator=coordinator,
                         failed_request=failed_route,
                     )
+            if task.status == "pending":
+                task.status = TaskState.IN_PROGRESS.value
+                task.updated_at = _utcnow()
             if task.status in TERMINAL_TASK_STATES or workflow.status in WORKFLOW_TERMINAL_STATES:
                 task.status = TaskState.IN_PROGRESS.value
+                task.updated_at = _utcnow()
                 workflow.status = WorkflowState.ACTIVE.value
                 workflow.phase = WorkflowState.ROUTING.value
                 workflow.state_version += 1

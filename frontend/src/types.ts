@@ -121,6 +121,29 @@ export interface TaskAgentPermission {
   updated_at: string;
 }
 
+export interface ProviderModel {
+  id: string;
+  display_name: string;
+  description?: string;
+  is_default: boolean;
+  capabilities?: string[] | Record<string, unknown>;
+}
+
+export interface ProviderModelCatalog {
+  provider: string;
+  models: ProviderModel[];
+  fetched_at: string;
+  stale: boolean;
+}
+
+export interface TaskAgentModel {
+  id: string;
+  task_id: string;
+  profile_id: string;
+  provider: string;
+  model_id: string;
+  updated_at: string;
+}
 export interface ToolApprovalRequestView {
   id: string;
   task_id: string;
@@ -191,6 +214,7 @@ export interface ControlPlaneView {
   };
   session_bindings: Array<Record<string, any>>;
   task_agent_permissions: TaskAgentPermission[];
+  task_agent_models: TaskAgentModel[];
   tool_approvals: ToolApprovalRequestView[];
   agent_runs: AgentRunView[];
   wake_requests: WakeRequestView[];
